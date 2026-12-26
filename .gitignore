@@ -1,0 +1,58 @@
+# Python / uv / build artifacts
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Test / Lint / Typecheck caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# OS & Editor
+.DS_Store
+.AppleDouble
+.LSOverride
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Environment & local secrets/config
+.env
+.env.*
+!.env.example
+config.local.toml
+
+# Large audio / cloning / SysEx session outputs
+sessions/
+captures/
+*.wav
+*.flac
+*.mp3
+*.m4a
+*.aiff
+*.ogg
+*.syx
+!tests/fixtures/*.syx
+!tests/fixtures/**/*.syx
