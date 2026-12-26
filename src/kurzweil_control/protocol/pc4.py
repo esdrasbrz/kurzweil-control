@@ -788,9 +788,10 @@ class PC4Adapter(KurzweilAdapter):
     ) -> None:
         """Write a section payload via Dump_Send.
 
-        Flash writes (mode_or_ch == 0x20 or section == 0x11 WRITE_COMMIT) are strictly gated by
-        SafetyGuard.check_write_allowed(). Volatile Edit Buffer section writes (mode_or_ch in
-        0..15) validate both channel and object_id bounds.
+        Flash writes (mode_or_ch == 0x20, section == 0x11, or flag == 0x11 WRITE_COMMIT) are
+        strictly gated by SafetyGuard.check_write_allowed(). Volatile Edit Buffer section writes
+        (mode_or_ch in 0..15 with section != 0x11 and flag != 0x11) validate both channel and
+        object_id bounds.
         """
         cmd_int = self._safety.validate_u7(cmd, name="cmd")
         sec_int = self._safety.validate_u7(section, name="section")
@@ -803,9 +804,11 @@ class PC4Adapter(KurzweilAdapter):
         if mode_or_ch != PC4_MODE_ROM_USER:
             self._safety.validate_channel(mode_or_ch)
 
+        write_commit_byte = int(PC4ProgramSection.WRITE_COMMIT)
         is_flash_write = (
             mode_or_ch == PC4_MODE_ROM_USER
-            or sec_int == int(PC4ProgramSection.WRITE_COMMIT)
+            or sec_int == write_commit_byte
+            or flag_int == write_commit_byte
         )
         if is_flash_write:
             self._safety.check_write_allowed(obj_id, allow_overwrite_id=allow_overwrite_id)
@@ -824,6 +827,34 @@ class PC4Adapter(KurzweilAdapter):
         self._transport.send_sysex(frame)
         if is_flash_write:
             self._safety.mark_slot_occupied(obj_id)
+
+    def commit_edit_buffer_program(
+        self,
+        slot_id: int,
+        name: str,
+        channel: int = 0,
+        *,
+        allow_overwrite_id: int | None = None,
+    ) -> None:
+        """Commit the active Edit Buffer Program on channel (0..15) to a safe User slot.
+
+        Matches PC4 SoundEditor `_Write_Module.Write_Prog_Obj`: sends Dump_Send with
+        cmd=0x02, mode_or_ch=channel, section=0x00, sub_idx=0x00, flag=0x11, and 20-byte
+        null-padded ASCII name. Strictly gated by SafetyGuard.check_write_allowed().
+        """
+        ch = self._safety.validate_channel(channel)
+        self._safety.check_write_allowed(slot_id, allow_overwrite_id=allow_overwrite_id)
+        self.write_object_section(
+            PC4SectionCommand.PROGRAM,
+            slot_id,
+            PC4ProgramSection.COMMON,
+            b"",
+            sub_idx=0,
+            mode_or_ch=ch,
+            flag=int(PC4ProgramSection.WRITE_COMMIT),
+            name=name,
+            allow_overwrite_id=allow_overwrite_id,
+        )
 
     def write_object(
         self,
