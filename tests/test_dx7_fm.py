@@ -140,3 +140,61 @@ def test_auto_detect_and_file_helpers(tmp_path: Path) -> None:
 
     with pytest.raises(Dx7SysexError):
         decode_dx7_syx(b"\xf0\x43\x00\x00\xf7")
+
+
+def test_dx7_security_no_header_leak_size_cap_and_7bit_channel_checks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H-01, H-04, L-03 security regressions for dx7_fm.py."""
+    # H-01: Unrecognized file bytes MUST NOT leak via error message hex header
+    secret = b"SECRET_TOKEN_DATA"
+    with pytest.raises(Dx7SysexError) as exc_info:
+        decode_dx7_syx(secret)
+    assert secret[:6].hex(" ") not in str(exc_info.value)
+    assert secret[:6].hex() not in str(exc_info.value)
+
+    # Also no header leak for 163B / 4104B non-DX7 payloads with F0..F7 framing
+    fake_163 = b"\xf0" + b"SECRET" + (b"\x01" * (VCED_TOTAL_SIZE - 8)) + b"\xf7"
+    with pytest.raises(Dx7SysexError) as exc_vced:
+        decode_vced(fake_163)
+    assert fake_163[:6].hex(" ") not in str(exc_vced.value)
+
+    fake_4104 = b"\xf0" + b"SECRET" + (b"\x01" * (VMEM_TOTAL_SIZE - 8)) + b"\xf7"
+    with pytest.raises(Dx7SysexError) as exc_vmem:
+        decode_vmem(fake_4104)
+    assert fake_4104[:6].hex(" ") not in str(exc_vmem.value)
+
+    # H-04: load_dx7_file checks is_file() and st_size <= 4104 BEFORE calling read_bytes()
+    oversized = tmp_path / "huge.syx"
+    oversized.write_bytes(b"\x00" * (VMEM_TOTAL_SIZE + 1))
+
+    def _forbid_read_bytes(self: Path) -> bytes:
+        raise AssertionError("read_bytes() must not be called on oversized or non-file paths")
+
+    monkeypatch.setattr(Path, "read_bytes", _forbid_read_bytes)
+    with pytest.raises(Dx7SysexError, match="exceeds maximum allowed size"):
+        load_dx7_file(oversized)
+    with pytest.raises(Dx7SysexError, match="not a regular file"):
+        load_dx7_file(tmp_path)
+
+    # L-03: decode_vced & decode_vmem enforce 7-bit data (< 0x80) and channel byte (0x00..0x0F)
+    vced_hi = bytearray(encode_vced(FmPatch.init_sine()))
+    vced_hi[10] = 0x80
+    with pytest.raises(Dx7SysexError, match="non-7-bit"):
+        decode_vced(bytes(vced_hi), verify_checksum=False)
+
+    vced_ch = bytearray(encode_vced(FmPatch.init_sine()))
+    vced_ch[2] = 0x10
+    with pytest.raises(Dx7SysexError, match="0x00..0x0F"):
+        decode_vced(bytes(vced_ch), verify_checksum=False)
+
+    vmem_hi = bytearray(encode_vmem([FmPatch.init_sine()]))
+    vmem_hi[100] = 0xFF
+    with pytest.raises(Dx7SysexError, match="non-7-bit"):
+        decode_vmem(bytes(vmem_hi), verify_checksum=False)
+
+    vmem_ch = bytearray(encode_vmem([FmPatch.init_sine()]))
+    vmem_ch[2] = 0x7F
+    with pytest.raises(Dx7SysexError, match="0x00..0x0F"):
+        decode_vmem(bytes(vmem_ch), verify_checksum=False)

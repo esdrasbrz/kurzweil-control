@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Literal
@@ -19,6 +21,25 @@ from kurzweil_control.audio.capture import AudioCaptureEngine
 
 _EPS = 1e-12
 _NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+_FFMPEG_TIMEOUT_S = 120
+_DEMUCS_TIMEOUT_S = 600
+
+
+def _validate_roformer_model(model: str) -> str:
+    """Ensure roformer_model is a plain filename without path separators or traversal."""
+    if (
+        not model
+        or "/" in model
+        or "\\" in model
+        or ".." in model
+        or "\x00" in model
+        or model in (".", "..")
+        or Path(model).name != model
+    ):
+        raise ValueError(
+            f"Invalid roformer_model {model!r}: must be a plain filename without path separators or '..'."
+        )
+    return model
 
 
 class CloningDependencyError(ImportError):
@@ -83,9 +104,19 @@ def load_audio(
     end_s: float | None = None,
 ) -> tuple[np.ndarray, int]:
     """Load audio from WAV/FLAC/OGG (via soundfile) or MP3/M4A/AAC (via ffmpeg), trimmed & stereoized."""
-    src = Path(path)
-    if not src.exists():
-        raise FileNotFoundError(f"Audio file not found: {src}")
+    if start_s is not None and (not math.isfinite(start_s) or start_s < 0):
+        raise ValueError(f"start_s must be finite and >= 0, got {start_s}")
+    if end_s is not None and (not math.isfinite(end_s) or end_s < 0):
+        raise ValueError(f"end_s must be finite and >= 0, got {end_s}")
+    if target_sr is not None and (isinstance(target_sr, bool) or not 8000 <= int(target_sr) <= 192000):
+        raise ValueError(f"target_sr must be in 8000..192000, got {target_sr!r}")
+
+    src_raw = Path(path)
+    if not src_raw.exists():
+        raise FileNotFoundError(f"Audio file not found: {src_raw}")
+    if not src_raw.is_file():
+        raise ValueError(f"Audio path is not a regular file: {src_raw}")
+    src = src_raw.resolve()
 
     audio: np.ndarray
     sr: int
@@ -100,7 +131,17 @@ def load_audio(
             ) from None
         with tempfile.TemporaryDirectory(prefix="kurzweil_dec_") as tmpdir:
             tmp_wav = Path(tmpdir) / "decoded.wav"
-            cmd = [ffmpeg_bin, "-y", "-v", "error", "-i", str(src)]
+            cmd = [
+                ffmpeg_bin,
+                "-nostdin",
+                "-y",
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-i",
+                f"file:{src}",
+            ]
             if start_s is not None and start_s > 0:
                 cmd.extend(["-ss", f"{start_s:.6f}"])
             if end_s is not None:
@@ -109,7 +150,14 @@ def load_audio(
                 else:
                     cmd.extend(["-to", f"{end_s:.6f}"])
             cmd.extend(["-c:a", "pcm_f32le", str(tmp_wav)])
-            subprocess.run(cmd, check=True)
+            subprocess.run(  # noqa: S603
+                cmd,
+                check=True,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=_FFMPEG_TIMEOUT_S,
+            )
             data, sr = sf.read(str(tmp_wav), dtype="float32", always_2d=True)
             audio = ensure_stereo(data)
             start_s = None
@@ -159,8 +207,14 @@ def separate_stems(
 
     Returns `(used_backend, selected_stem_path, all_stems_map)`.
     """
-    src = Path(input_path)
-    out = Path(output_dir)
+    _validate_roformer_model(roformer_model)
+    src_raw = Path(input_path)
+    if not src_raw.exists():
+        raise FileNotFoundError(f"Audio file not found: {src_raw}")
+    if not src_raw.is_file():
+        raise ValueError(f"Audio path is not a regular file: {src_raw}")
+    src = src_raw.resolve()
+    out = Path(output_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
 
     if backend == "none":
@@ -191,12 +245,12 @@ def separate_stems(
                 ) from None
 
     if backend in ("auto", "htdemucs_6s"):
-        demucs_bin = shutil.which("demucs")
         try:
             import demucs  # type: ignore[import-not-found]  # noqa: F401
+
             has_demucs = True
         except ImportError:
-            has_demucs = demucs_bin is not None
+            has_demucs = False
 
         if not has_demucs:
             raise CloningDependencyError(
@@ -205,16 +259,31 @@ def separate_stems(
                 "or pass `separate_backend='none'` for an already-isolated sample."
             )
 
+        stem_dir = (out / "htdemucs_6s" / src.stem).resolve()
+        if not stem_dir.is_relative_to(out):
+            raise ValueError(
+                f"Refusing stem output path outside output_dir: {stem_dir} (stem={src.stem!r})"
+            )
+
         cmd = [
-            demucs_bin or "demucs",
+            sys.executable,
+            "-m",
+            "demucs",
             "-n",
             "htdemucs_6s",
             "-o",
             str(out),
+            "--",
             str(src),
         ]
-        subprocess.run(cmd, check=True)
-        stem_dir = out / "htdemucs_6s" / src.stem
+        subprocess.run(  # noqa: S603
+            cmd,
+            check=True,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=_DEMUCS_TIMEOUT_S,
+        )
         stems = {p.stem.lower(): p for p in sorted(stem_dir.glob("*.wav"))} if stem_dir.exists() else {}
         inst_map = {
             "piano": "piano",

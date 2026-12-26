@@ -51,6 +51,73 @@ def _deep_diff(
     return diffs
 
 
+_YAML_RESERVED_TOKENS: frozenset[str] = frozenset(
+    {
+        "true",
+        "false",
+        "null",
+        "yes",
+        "no",
+        "on",
+        "off",
+        "~",
+        ".nan",
+        ".inf",
+        "+.inf",
+        "-.inf",
+    }
+)
+_YAML_INDICATOR_PREFIXES: tuple[str, ...] = (
+    "-",
+    "?",
+    ":",
+    ",",
+    "[",
+    "]",
+    "{",
+    "}",
+    "#",
+    "&",
+    "*",
+    "!",
+    "|",
+    ">",
+    "'",
+    '"',
+    "%",
+    "@",
+    "`",
+)
+
+
+def _quote_yaml_str(text: str) -> str:
+    out: list[str] = ['"']
+    for ch in text:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\u{ord(ch):04X}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def _format_yaml_key(key: Any) -> str:
+    k_str = str(key)
+    if not k_str.isidentifier() or k_str.lower() in _YAML_RESERVED_TOKENS:
+        return _quote_yaml_str(k_str)
+    return k_str
+
+
 def dump_yaml_lines(value: Any, indent: int = 0) -> list[str]:
     """Render JSON-compatible dicts/lists/scalars to clean, readable YAML without extra deps."""
     pad = " " * indent
@@ -59,11 +126,12 @@ def dump_yaml_lines(value: Any, indent: int = 0) -> list[str]:
             return [f"{pad}{{}}"]
         lines: list[str] = []
         for k, v in value.items():
+            key_str = _format_yaml_key(k)
             if isinstance(v, (dict, list)) and v:
-                lines.append(f"{pad}{k}:")
+                lines.append(f"{pad}{key_str}:")
                 lines.extend(dump_yaml_lines(v, indent + 2))
             else:
-                lines.append(f"{pad}{k}: {_format_yaml_scalar(v)}")
+                lines.append(f"{pad}{key_str}: {_format_yaml_scalar(v)}")
         return lines
     if isinstance(value, list):
         if not value:
@@ -96,9 +164,18 @@ def _format_yaml_scalar(value: Any) -> str:
     if isinstance(value, dict) and not value:
         return "{}"
     text = str(value)
-    if text == "" or any(ch in text for ch in (":", "#", "\n", '"', "'")) or text != text.strip():
-        escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
-        return f'"{escaped}"'
+    needs_quote = (
+        text == ""
+        or text != text.strip()
+        or text.lower() in _YAML_RESERVED_TOKENS
+        or text.startswith(_YAML_INDICATOR_PREFIXES)
+        or any(
+            ch in (":", "#", "\n", "\r", "\t", '"', "'") or ord(ch) < 0x20 or ord(ch) == 0x7F
+            for ch in text
+        )
+    )
+    if needs_quote:
+        return _quote_yaml_str(text)
     return text
 
 

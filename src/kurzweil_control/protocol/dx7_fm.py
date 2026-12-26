@@ -277,10 +277,14 @@ def decode_vced(syx: bytes | bytearray, *, verify_checksum: bool = True) -> FmPa
         raise Dx7SysexError(f"Expected {VCED_TOTAL_SIZE}-byte DX7 VCED packet, got {len(raw)}")
     if raw[0] != 0xF0 or raw[-1] != 0xF7:
         raise Dx7SysexError("DX7 VCED packet missing F0/F7 framing")
+    if not all(b < 0x80 for b in raw[1:-1]):
+        raise Dx7SysexError("DX7 VCED packet contains illegal non-7-bit data byte (>= 0x80)")
+    if not 0x00 <= raw[2] <= 0x0F:
+        raise Dx7SysexError("Invalid DX7 VCED sub-status/channel byte (must be 0x00..0x0F)")
     if raw[1] != DX7_MANUFACTURER_ID or raw[3] != DX7_FORMAT_VCED:
-        raise Dx7SysexError(f"Invalid DX7 VCED header: {raw[:6].hex(' ')}")
+        raise Dx7SysexError("Invalid DX7 VCED manufacturer or format header")
     if raw[4] != 0x01 or raw[5] != 0x1B:
-        raise Dx7SysexError(f"Unexpected DX7 VCED byte count header: {raw[4]:02X} {raw[5]:02X}")
+        raise Dx7SysexError("Unexpected DX7 VCED byte count header")
 
     payload = raw[6 : 6 + VCED_PAYLOAD_SIZE]
     checksum = raw[6 + VCED_PAYLOAD_SIZE]
@@ -326,10 +330,14 @@ def decode_vmem(syx: bytes | bytearray, *, verify_checksum: bool = True) -> list
         raise Dx7SysexError(f"Expected {VMEM_TOTAL_SIZE}-byte DX7 VMEM packet, got {len(raw)}")
     if raw[0] != 0xF0 or raw[-1] != 0xF7:
         raise Dx7SysexError("DX7 VMEM packet missing F0/F7 framing")
+    if not all(b < 0x80 for b in raw[1:-1]):
+        raise Dx7SysexError("DX7 VMEM packet contains illegal non-7-bit data byte (>= 0x80)")
+    if not 0x00 <= raw[2] <= 0x0F:
+        raise Dx7SysexError("Invalid DX7 VMEM sub-status/channel byte (must be 0x00..0x0F)")
     if raw[1] != DX7_MANUFACTURER_ID or raw[3] != DX7_FORMAT_VMEM:
-        raise Dx7SysexError(f"Invalid DX7 VMEM header: {raw[:6].hex(' ')}")
+        raise Dx7SysexError("Invalid DX7 VMEM manufacturer or format header")
     if raw[4] != 0x20 or raw[5] != 0x00:
-        raise Dx7SysexError(f"Unexpected DX7 VMEM byte count header: {raw[4]:02X} {raw[5]:02X}")
+        raise Dx7SysexError("Unexpected DX7 VMEM byte count header")
 
     payload = raw[6 : 6 + VMEM_PAYLOAD_SIZE]
     checksum = raw[6 + VMEM_PAYLOAD_SIZE]
@@ -353,13 +361,24 @@ def decode_dx7_syx(syx: bytes | bytearray, *, verify_checksum: bool = True) -> l
     if len(raw) == VMEM_TOTAL_SIZE and len(raw) > 3 and raw[3] == DX7_FORMAT_VMEM:
         return decode_vmem(raw, verify_checksum=verify_checksum)
     raise Dx7SysexError(
-        f"Unrecognized DX7 SysEx format (len={len(raw)}, header={raw[:6].hex(' ')})"
+        f"Unrecognized DX7 SysEx format (expected {VCED_TOTAL_SIZE}B VCED or "
+        f"{VMEM_TOTAL_SIZE}B VMEM, got {len(raw)}B)"
     )
 
 
 def load_dx7_file(path: Path | str, *, verify_checksum: bool = True) -> list[FmPatch]:
     """Load and decode a Yamaha DX7 .syx file (VCED or VMEM)."""
-    data = Path(path).read_bytes()
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"DX7 SysEx file not found: {p}")
+    if not p.is_file():
+        raise Dx7SysexError(f"DX7 SysEx path is not a regular file: {p}")
+    size = p.stat().st_size
+    if size > VMEM_TOTAL_SIZE:
+        raise Dx7SysexError(
+            f"DX7 SysEx file exceeds maximum allowed size ({size} > {VMEM_TOTAL_SIZE} bytes)"
+        )
+    data = p.read_bytes()
     return decode_dx7_syx(data, verify_checksum=verify_checksum)
 
 

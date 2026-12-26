@@ -272,6 +272,19 @@ class MidiPlayer:
         if ordered and ordered[0].time_s < 0:
             raise ValueError("MidiEvent.time_s must be >= 0")
 
+        for ev in ordered:
+            if ev.kind == "raw":
+                if ev.raw is None:
+                    raise ValueError("MidiEvent(kind='raw') requires raw bytes")
+                raw_bytes = bytes(ev.raw)
+                if not raw_bytes:
+                    raise ValueError("MidiEvent(kind='raw') cannot be empty")
+                if raw_bytes[0] == 0xF0 or 0xF0 in raw_bytes or 0xF7 in raw_bytes:
+                    raise ValueError(
+                        "SysEx messages (0xF0/0xF7) are not permitted in MidiEvent(kind='raw'); "
+                        "use KurzweilAdapter and SafetyGuard for SysEx transmission"
+                    )
+
         active_notes: set[tuple[int, int]] = set()
         touched_channels: set[int] = set()
         current_t = 0.0

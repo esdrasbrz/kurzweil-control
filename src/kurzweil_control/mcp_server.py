@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import math
+import os
+import re
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -24,6 +27,7 @@ from kurzweil_control.audio.devices import (
     probe_inputs,
 )
 from kurzweil_control.cli import (
+    FRIENDLY_CC_MAP,
     _load_cloning_session,
     apply_param_to_adapter,
     normalize_edit_path,
@@ -36,8 +40,9 @@ from kurzweil_control.config import AppConfig, load_config
 from kurzweil_control.midi.player import MidiEvent, MidiPlayer, parse_note
 from kurzweil_control.midi.transport import RtMidiTransport
 from kurzweil_control.protocol.base import ObjectType, SynthMode
-from kurzweil_control.protocol.dx7_fm import decode_dx7_syx
+from kurzweil_control.protocol.dx7_fm import VMEM_TOTAL_SIZE, decode_dx7_syx
 from kurzweil_control.protocol.pc4 import PC4Adapter
+from kurzweil_control.protocol.pc4_opcodes import PC4NrpnAddress, PC4NrpnSpace, parse_nrpn_path
 from kurzweil_control.protocol.safety import (
     OccupiedSlotError,
     SafetyGuard,
@@ -46,6 +51,189 @@ from kurzweil_control.protocol.safety import (
 
 _VALID_OBJECT_TYPES: frozenset[str] = frozenset({"program", "multi", "fx_chain", "keymap", "song"})
 _PROBEABLE_OBJECT_TYPES: frozenset[str] = frozenset({"program", "multi", "fx_chain"})
+_ALLOWED_SEQUENCE_KINDS: frozenset[str] = frozenset(
+    {"note_on", "note_off", "cc", "program_change", "pitch_bend"}
+)
+_VERIFIED_VOLATILE_NRPN_SPACES: frozenset[int] = frozenset(
+    {
+        int(PC4NrpnSpace.VAST_ALG),
+        int(PC4NrpnSpace.SYSTEM_MODE),
+    }
+)
+_FLASH_COMMIT_NRPN_ADDRESSES: frozenset[tuple[int, int, int, int, int]] = frozenset(
+    {
+        (int(PC4NrpnSpace.VAST_ALG), 0, 0, 0, 0x07),  # vast.alg.save
+    }
+)
+
+MAX_MCP_DURATION_S = 60.0
+MAX_MCP_STRUM_MS = 5000.0
+MAX_MCP_NOTES = 32
+MAX_MCP_SEQUENCE_EVENTS = 2048
+MAX_MCP_SEQUENCE_TIME_S = 120.0
+MIN_MCP_SAMPLE_RATE_HZ = 8000
+MAX_MCP_SAMPLE_RATE_HZ = 192000
+MAX_MCP_TRIALS = 200
+MAX_MCP_PARAM_SPECS = 32
+MAX_MCP_LIST_SPAN = 512
+
+
+def _get_mcp_root() -> Path:
+    """Return the resolved root directory confining all MCP filesystem operations."""
+    env_root = os.environ.get("KURZWEIL_MCP_ROOT")
+    if env_root and env_root.strip():
+        return Path(env_root).expanduser().resolve()
+    return Path.cwd().resolve()
+
+
+def _is_valid_wav_file(path: Path) -> bool:
+    """Check whether an existing file begins with a standard RIFF/RF64/RIFX WAVE header."""
+    try:
+        with path.open("rb") as fh:
+            hdr = fh.read(12)
+    except OSError:
+        return False
+    return len(hdr) >= 12 and hdr[:4] in (b"RIFF", b"RF64", b"RIFX") and hdr[8:12] == b"WAVE"
+
+
+def _resolve_mcp_path(
+    raw_path: str | Path,
+    *,
+    must_exist: bool = False,
+    allowed_suffixes: Collection[str] | None = None,
+    is_dir: bool = False,
+) -> Path:
+    """Resolve and confine a file/directory path strictly within KURZWEIL_MCP_ROOT (or cwd).
+
+    - Rejects NUL bytes, path traversal (`..`), and symlinks escaping the allowed root.
+    - Refuses symlink targets and existing non-WAV files on output paths.
+    - Checks containment before existence to avoid probing outside the workspace root.
+    """
+    text = str(raw_path).strip()
+    if not text or "\x00" in text:
+        raise ValueError(f"Invalid path: {raw_path!r}")
+
+    allowed_root = _get_mcp_root()
+    candidate = Path(text).expanduser()
+    raw_target = candidate if candidate.is_absolute() else (allowed_root / candidate)
+
+    resolved = raw_target.resolve()
+    if not resolved.is_relative_to(allowed_root):
+        raise ValueError(
+            f"Path {raw_path!r} resolves outside allowed MCP workspace root {allowed_root}"
+        )
+
+    if not must_exist and raw_target.is_symlink():
+        raise ValueError(f"Refusing to write to symlink target: {raw_target}")
+
+    norm_suffixes: frozenset[str] | None = (
+        frozenset(s.lower() for s in allowed_suffixes) if allowed_suffixes is not None else None
+    )
+    if (
+        norm_suffixes is not None
+        and not is_dir
+        and (
+            resolved.suffix.lower() not in norm_suffixes
+            or raw_target.suffix.lower() not in norm_suffixes
+        )
+    ):
+        raise ValueError(
+            f"Path {raw_path!r} must have suffix in {sorted(norm_suffixes)}, got {raw_target.suffix!r}"
+        )
+
+    if must_exist:
+        if not resolved.exists():
+            raise FileNotFoundError(f"Path not found: {resolved}")
+        if is_dir:
+            if not resolved.is_dir():
+                raise ValueError(f"Expected directory path, got non-directory: {resolved}")
+        elif not resolved.is_file():
+            raise ValueError(f"Expected regular file path, got non-file: {resolved}")
+    elif resolved.exists():
+        if is_dir:
+            if not resolved.is_dir():
+                raise ValueError(f"Expected directory path, got existing file: {resolved}")
+        else:
+            if resolved.is_dir():
+                raise ValueError(f"Expected file path, got existing directory: {resolved}")
+            if norm_suffixes is not None and ".wav" in norm_suffixes and not _is_valid_wav_file(resolved):
+                raise ValueError(f"Refusing to overwrite existing non-WAV file: {resolved}")
+
+    return resolved
+
+
+def _check_finite_range(
+    value: float,
+    name: str,
+    lo: float,
+    hi: float,
+    *,
+    strict_lo: bool = False,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if strict_lo:
+        if val <= lo or val > hi:
+            raise ValueError(f"{name} must be in ({lo}, {hi}], got {val}")
+    elif val < lo or val > hi:
+        raise ValueError(f"{name} must be in [{lo}, {hi}], got {val}")
+    return val
+
+
+def _check_int_range(value: int, name: str, lo: int, hi: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not lo <= value <= hi:
+        raise ValueError(f"{name} must be an integer in {lo}..{hi}, got {value!r}")
+    return value
+
+
+def _validate_volatile_nrpn(
+    param_path: str,
+    *,
+    layer: int = 1,
+    use_ksa: bool = False,
+    allow_raw: bool = False,
+) -> tuple[str, PC4NrpnAddress]:
+    """Resolve and enforce volatile-only edit policy unless allow_raw=True."""
+    resolved = normalize_edit_path(param_path, layer=layer)
+    if not allow_raw and param_path.strip().lower() == "vast.alg.save":
+        raise SafetyViolationError(
+            "Refusing flash-committing parameter 'vast.alg.save' (11.0.0.7) in volatile edit tool "
+            "unless allow_raw=True is explicitly provided."
+        )
+    addr = parse_nrpn_path(resolved, layer=layer, allow_flash_commit=allow_raw)
+    if not allow_raw:
+        if use_ksa:
+            raise SafetyViolationError(
+                "Raw KSA edits are disabled in volatile edit mode; pass allow_raw=True explicitly."
+            )
+        addr_tuple = (addr.space, addr.sub_block, addr.page, addr.param_hi, addr.param_lo)
+        if addr_tuple in _FLASH_COMMIT_NRPN_ADDRESSES:
+            raise SafetyViolationError(
+                "Refusing flash-committing parameter 'vast.alg.save' (11.0.0.7) in volatile edit tool "
+                "unless allow_raw=True is explicitly provided."
+            )
+        if addr.space not in _VERIFIED_VOLATILE_NRPN_SPACES:
+            raise SafetyViolationError(
+                f"NRPN space 0x{addr.space:02X} is not in verified volatile spaces "
+                f"{sorted(_VERIFIED_VOLATILE_NRPN_SPACES)}. Pass allow_raw=True for raw NRPN edits."
+            )
+    return resolved, addr
+
+
+def _validate_clone_param_key(key: str, *, layer: int = 1) -> None:
+    """Validate parameter keys accepted by MCP tone-cloning tools (CC/program_id/volatile NRPN only)."""
+    clean = key.strip()
+    lower = clean.lower()
+    if lower == "program_id" or lower in FRIENDLY_CC_MAP:
+        return
+    if lower.startswith("cc:"):
+        cc_num = int(lower.split(":", 1)[1], 0)
+        _check_int_range(cc_num, "cc", 0, 127)
+        return
+    _validate_volatile_nrpn(clean, layer=layer, use_ksa=False, allow_raw=False)
 
 mcp = _MCPServer(
     "kurzweil-control",
@@ -236,6 +424,9 @@ def kurzweil_probe_audio_inputs(
     sysex_id: int | None = None,
 ) -> dict[str, Any]:
     """Probe all inputs on an audio interface while playing a gentle note to detect active Kurzweil L/R channels."""
+    _check_finite_range(duration_s, "duration_s", 0.0, MAX_MCP_DURATION_S, strict_lo=True)
+    _check_int_range(velocity, "velocity", 1, 127)
+    _check_int_range(midi_channel, "midi_channel", 0, 15)
     cfg = load_config()
     dev = audio_device or cfg.audio.device
     midi_note = parse_note(note)
@@ -373,11 +564,40 @@ def kurzweil_list_objects(
     midi_port: str | None = None,
     sysex_id: int | None = None,
 ) -> dict[str, Any]:
-    """Scan and list Factory or User objects in the specified ID range."""
+    """Scan and list Factory or User objects in the specified ID range (max 512 IDs per call)."""
     cfg = load_config()
     otype = _validate_object_type(object_type)
+    if id_start is not None:
+        _check_int_range(id_start, "id_start", 0, 16383)
+    if id_end is not None:
+        _check_int_range(id_end, "id_end", 0, 16383)
+
+    eff_start = (
+        cfg.safety.factory_id_limit
+        if (id_start is None and user_only)
+        else (1 if id_start is None else id_start)
+    )
+    if user_only and eff_start < cfg.safety.factory_id_limit:
+        eff_start = cfg.safety.factory_id_limit
+    if id_end is None:
+        eff_end = (
+            min(eff_start + MAX_MCP_LIST_SPAN - 1, cfg.safety.scratch_id_max)
+            if user_only
+            else min(eff_start + 127, cfg.safety.factory_id_limit - 1)
+        )
+    else:
+        eff_end = id_end
+
+    if eff_end < eff_start:
+        raise ValueError(f"id_end ({eff_end}) must be >= id_start ({eff_start})")
+    if (eff_end - eff_start + 1) > MAX_MCP_LIST_SPAN:
+        raise ValueError(
+            f"Requested object scan range ({eff_start}..{eff_end}, {eff_end - eff_start + 1} IDs) "
+            f"exceeds maximum allowed MCP span of {MAX_MCP_LIST_SPAN} IDs."
+        )
+
     with _open_adapter(midi_port, sysex_id=sysex_id, config=cfg) as adapter:
-        items = adapter.list_objects(otype, user_only=user_only, id_start=id_start, id_end=id_end)
+        items = adapter.list_objects(otype, user_only=user_only, id_start=eff_start, id_end=eff_end)
     return {
         "object_type": otype,
         "count": len(items),
@@ -406,19 +626,36 @@ def kurzweil_edit_param(
     layer: int = 1,
     use_ksa: bool = False,
     ksa_prefix: int = 0,
+    allow_raw: bool = False,
     midi_port: str | None = None,
     sysex_id: int | None = None,
 ) -> dict[str, Any]:
-    """Modify a live Edit Buffer parameter via Kurzweil CC 110-119 NRPN or KSA (volatile, zero flash wear)."""
+    """Modify a live Edit Buffer parameter via Kurzweil CC 110-119 NRPN or KSA (volatile, zero flash wear).
+
+    By default restricts edits to verified volatile parameter spaces and refuses flash-committing
+    addresses (such as `vast.alg.save`) and raw KSA unless `allow_raw=True` is explicitly passed.
+    """
+    _check_int_range(channel, "channel", 0, 15)
+    _check_int_range(layer, "layer", 1, 32)
+    _check_int_range(ksa_prefix, "ksa_prefix", 0, 127)
     cfg = load_config()
-    resolved = normalize_edit_path(param_path, layer=layer)
+    resolved, addr = _validate_volatile_nrpn(
+        param_path, layer=layer, use_ksa=use_ksa, allow_raw=allow_raw
+    )
     with _open_adapter(midi_port, sysex_id=sysex_id, config=cfg) as adapter:
         if use_ksa:
-            from kurzweil_control.protocol.pc4_opcodes import parse_nrpn_path
-
-            addr = parse_nrpn_path(resolved, layer=layer)
             adapter.set_edit_param_ksa(
                 ksa_prefix,
+                addr.sub_block,
+                addr.page,
+                addr.param_hi,
+                addr.param_lo,
+                value,
+                channel=channel,
+            )
+        elif allow_raw:
+            adapter.set_edit_param_nrpn(
+                addr.space,
                 addr.sub_block,
                 addr.page,
                 addr.param_hi,
@@ -457,20 +694,32 @@ def kurzweil_send_cc(
 def kurzweil_import_dx7(
     syx_path: str,
     verify_checksum: bool = True,
+    allow_bulk_vmem: bool = False,
     midi_port: str | None = None,
     sysex_id: int | None = None,
 ) -> dict[str, Any]:
     """Validate and transmit a Yamaha DX7 VCED (163B) or VMEM (4104B) .syx file to the PC4."""
+    if not verify_checksum:
+        raise ValueError(
+            "verify_checksum=False is not permitted via MCP; DX7 checksum verification is enforced."
+        )
     cfg = load_config()
-    path = Path(syx_path).expanduser()
-    if not path.is_file():
-        raise FileNotFoundError(f"DX7 SysEx file not found: {path}")
+    path = _resolve_mcp_path(syx_path, must_exist=True, allowed_suffixes=(".syx",))
+    file_size = path.stat().st_size
+    if file_size > VMEM_TOTAL_SIZE:
+        raise ValueError(
+            f"DX7 SysEx file too large ({file_size} bytes; max {VMEM_TOTAL_SIZE} bytes): {path.name}"
+        )
     raw = path.read_bytes()
-    patches = decode_dx7_syx(raw, verify_checksum=verify_checksum)
+    patches = decode_dx7_syx(raw, verify_checksum=True)
+    if len(raw) == VMEM_TOTAL_SIZE and not allow_bulk_vmem:
+        raise SafetyViolationError(
+            "Refusing to transmit 32-voice DX7 VMEM bulk bank (4104 bytes) unless allow_bulk_vmem=True."
+        )
     with _open_adapter(midi_port, sysex_id=sysex_id, config=cfg) as adapter:
-        adapter.send_dx7_sysex(raw, verify_checksum=verify_checksum)
+        adapter.send_dx7_sysex(raw, verify_checksum=True, allow_bulk_vmem=allow_bulk_vmem)
     return {
-        "syx_path": str(path.resolve()),
+        "syx_path": str(path),
         "bytes": len(raw),
         "format": "VCED" if len(patches) == 1 else "VMEM",
         "voice_count": len(patches),
@@ -532,11 +781,13 @@ def kurzweil_scratch_save_as(
                 if adapter.is_slot_empty(otype, candidate):
                     break
                 occupied.add(candidate)
-            target_slot = adapter.safety.allocate_scratch_slot(occupied_ids=occupied)
+            target_slot = adapter.safety.allocate_scratch_slot(
+                occupied_ids=occupied, object_type=otype
+            )
             try:
                 adapter.save_object_as(otype, target_slot, name, allow_overwrite_id=allow_overwrite_id)
             finally:
-                adapter.safety.release_scratch_slot(target_slot)
+                adapter.safety.release_scratch_slot(target_slot, object_type=otype)
         else:
             _ensure_slot_checked(adapter, otype, slot, allow_overwrite_id=allow_overwrite_id)
             target_slot = slot
@@ -601,45 +852,80 @@ def kurzweil_play_and_record(
 
     Returns the saved WAV path plus peak_dbfs, rms_dbfs, snr_db, clipping, low_snr, and warnings.
     """
+    _check_finite_range(duration_s, "duration_s", 0.0, MAX_MCP_DURATION_S, strict_lo=True)
+    _check_finite_range(strum_ms, "strum_ms", 0.0, MAX_MCP_STRUM_MS)
+    _check_int_range(velocity, "velocity", 1, 127)
+    _check_int_range(channel, "channel", 0, 15)
+    if notes is not None and len(notes) > MAX_MCP_NOTES:
+        raise ValueError(f"Too many notes ({len(notes)}; max {MAX_MCP_NOTES}).")
+    if sequence is not None and len(sequence) > MAX_MCP_SEQUENCE_EVENTS:
+        raise ValueError(
+            f"Sequence too long ({len(sequence)} events; max {MAX_MCP_SEQUENCE_EVENTS})."
+        )
+
     cfg = load_config()
     dev, chans = _resolve_audio_settings(cfg, audio_device=audio_device, input_channels=input_channels)
-    engine = _create_capture_engine(dev, chans, cfg.audio.sample_rate)
-
-    out_path = (
-        Path(output_wav).expanduser()
-        if output_wav
-        else Path("captures") / f"pc4_play_{int(time.time() * 1000)}.wav"
+    out_path = _resolve_mcp_path(
+        output_wav if output_wav else Path("captures") / f"pc4_play_{int(time.time() * 1000)}.wav",
+        must_exist=False,
+        allowed_suffixes=(".wav",),
     )
+
+    events: list[MidiEvent] = []
+    if sequence:
+        for idx, ev in enumerate(sequence):
+            kind = str(ev.get("kind", "note_on"))
+            if kind not in _ALLOWED_SEQUENCE_KINDS:
+                raise ValueError(
+                    f"Unsupported sequence event kind {kind!r} at index {idx}. "
+                    f"Allowed: {sorted(_ALLOWED_SEQUENCE_KINDS)}"
+                )
+            ev_time = _check_finite_range(
+                float(ev.get("time_s", 0.0)),
+                f"sequence[{idx}].time_s",
+                0.0,
+                MAX_MCP_SEQUENCE_TIME_S,
+            )
+            d1 = ev.get("data1", 60)
+            if kind in ("note_on", "note_off") and isinstance(d1, str):
+                d1 = parse_note(d1)
+            events.append(
+                MidiEvent(
+                    time_s=ev_time,
+                    kind=cast(Any, kind),
+                    channel=_check_int_range(int(ev.get("channel", channel)), f"sequence[{idx}].channel", 0, 15),
+                    data1=int(d1),
+                    data2=int(ev.get("data2", velocity if kind == "note_on" else 0)),
+                )
+            )
+
+    engine = _create_capture_engine(dev, chans, cfg.audio.sample_rate)
 
     with _open_adapter(midi_port, sysex_id=sysex_id, config=cfg) as adapter:
         player = MidiPlayer(adapter.transport)
 
-        if sequence:
-            events: list[MidiEvent] = []
-            for ev in sequence:
-                kind = ev.get("kind", "note_on")
-                d1 = ev.get("data1", 60)
-                if kind in ("note_on", "note_off") and isinstance(d1, str):
-                    d1 = parse_note(d1)
-                events.append(
-                    MidiEvent(
-                        time_s=float(ev.get("time_s", 0.0)),
-                        kind=kind,
-                        channel=int(ev.get("channel", channel)),
-                        data1=int(d1),
-                        data2=int(ev.get("data2", velocity if kind == "note_on" else 0)),
-                    )
-                )
+        if events:
             hold = max((e.time_s for e in events), default=duration_s)
+            extra_kw: dict[str, Any] = (
+                {"max_duration_s": MAX_MCP_SEQUENCE_TIME_S} if hold > MAX_MCP_DURATION_S else {}
+            )
             captured = engine.record_with_midi(
                 lambda: player.play_sequence(events, panic_on_exit=True),
                 hold_s=hold,
                 metadata={"mode": "sequence", "event_count": len(events)},
+                **extra_kw,
             )
             stimulus_info: dict[str, Any] = {"mode": "sequence", "event_count": len(events)}
         elif notes and len(notes) > 1:
             parsed = [parse_note(n) for n in notes]
             hold = duration_s + (strum_ms / 1000.0) * max(0, len(parsed) - 1)
+            if hold > MAX_MCP_SEQUENCE_TIME_S:
+                raise ValueError(
+                    f"Total chord hold duration ({hold:.2f}s) exceeds max {MAX_MCP_SEQUENCE_TIME_S}s."
+                )
+            extra_kw = (
+                {"max_duration_s": MAX_MCP_SEQUENCE_TIME_S} if hold > MAX_MCP_DURATION_S else {}
+            )
             captured = engine.record_with_midi(
                 lambda: player.play_chord(
                     parsed,
@@ -651,6 +937,7 @@ def kurzweil_play_and_record(
                 ),
                 hold_s=hold,
                 metadata={"mode": "chord", "notes": notes, "midi_notes": parsed},
+                **extra_kw,
             )
             stimulus_info = {"mode": "chord", "notes": notes, "midi_notes": parsed}
         else:
@@ -698,10 +985,16 @@ def kurzweil_clone_start(
 
     Returns session_dir, target_wav_path, extracted MIDI stimulus, and full TimbreProfile JSON.
     """
+    _check_int_range(sample_rate, "sample_rate", MIN_MCP_SAMPLE_RATE_HZ, MAX_MCP_SAMPLE_RATE_HZ)
     cfg = load_config()
     dev, chans = _resolve_audio_settings(cfg, audio_device=audio_device, input_channels=input_channels)
-    src = Path(audio_file).expanduser()
-    sdir = Path(session_dir).expanduser() if session_dir else Path("sessions") / f"{src.stem}_{int(time.time())}"
+    src = _resolve_mcp_path(audio_file, must_exist=True)
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]", "_", src.stem) or "session"
+    sdir = _resolve_mcp_path(
+        session_dir if session_dir else Path("sessions") / f"{safe_stem}_{int(time.time())}",
+        must_exist=False,
+        is_dir=True,
+    )
     start_s = parse_time_seconds(start)
     end_s = parse_time_seconds(end)
 
@@ -743,8 +1036,18 @@ def kurzweil_clone_iterate(
     Returns exact file paths to iter_k_ab.wav, iter_k_compare.png, iter_k_metrics.json, and iter_k_pc4.wav
     so the AI assistant can inspect them directly via read_file.
     """
+    _check_int_range(channel, "channel", 0, 15)
+    _check_int_range(layer, "layer", 1, 32)
     cfg = load_config()
-    session = _load_cloning_session(session_dir)
+    sdir = _resolve_mcp_path(session_dir, must_exist=False, is_dir=True)
+    edits: dict[str, Any] = dict(params or {})
+    if len(edits) > MAX_MCP_PARAM_SPECS:
+        raise ValueError(f"Too many params ({len(edits)}; max {MAX_MCP_PARAM_SPECS}).")
+    for k, v in edits.items():
+        _validate_clone_param_key(k, layer=layer)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+            raise ValueError(f"Parameter {k!r} value must be finite, got {v!r}")
+    session = _load_cloning_session(sdir)
     dev = audio_device or session.config.audio_device
     chans = (
         parse_input_channels(input_channels)
@@ -752,7 +1055,6 @@ def kurzweil_clone_iterate(
         else session.config.input_channels
     )
     engine = _create_capture_engine(dev, chans, session.config.sample_rate)
-    edits: dict[str, Any] = dict(params or {})
 
     with _open_adapter(midi_port, sysex_id=sysex_id, config=cfg) as adapter:
         def _apply_and_record(pdict: dict[str, Any], stim: MidiProbeStimulus) -> np.ndarray:
@@ -788,8 +1090,10 @@ def kurzweil_clone_compare(
 
     Returns exact file paths to iter_k_ab.wav, iter_k_compare.png, iter_k_metrics.json, and iter_k_pc4.wav.
     """
-    session = _load_cloning_session(session_dir)
-    audio, sr = load_audio(Path(candidate_wav).expanduser(), target_sr=session.config.sample_rate)
+    sdir = _resolve_mcp_path(session_dir, must_exist=False, is_dir=True)
+    cand = _resolve_mcp_path(candidate_wav, must_exist=True)
+    session = _load_cloning_session(sdir)
+    audio, sr = load_audio(cand, target_sr=session.config.sample_rate)
     record, report = session.evaluate_candidate(
         audio,
         sample_rate=sr,
@@ -830,9 +1134,19 @@ def kurzweil_clone_optimize(
     Each item in param_specs should have: {name, min_val, max_val, initial, integer (optional)}.
     Returns best parameters, similarity score, and exact paths to the winning iteration's multimodal artifacts.
     """
+    _check_int_range(max_trials, "max_trials", 1, MAX_MCP_TRIALS)
+    _check_int_range(channel, "channel", 0, 15)
+    _check_int_range(layer, "layer", 1, 32)
+    if not param_specs or len(param_specs) > MAX_MCP_PARAM_SPECS:
+        raise ValueError(
+            f"param_specs must contain 1..{MAX_MCP_PARAM_SPECS} entries, got {len(param_specs)}."
+        )
     cfg = load_config()
-    session = _load_cloning_session(session_dir)
+    sdir = _resolve_mcp_path(session_dir, must_exist=False, is_dir=True)
     specs = [ParameterSpec.model_validate(s) for s in param_specs]
+    for spec in specs:
+        _validate_clone_param_key(spec.name, layer=layer)
+    session = _load_cloning_session(sdir)
     dev = audio_device or session.config.audio_device
     chans = (
         parse_input_channels(input_channels)

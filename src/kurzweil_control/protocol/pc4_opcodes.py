@@ -191,6 +191,33 @@ class PC4NrpnSpace(IntEnum):
     SYSTEM_MODE = 0x0C
 
 
+# Strict verified opcode / section / flag allowlists (Rule 4: never send unverified F0 07 46 01 opcodes)
+VERIFIED_SECTION_COMMANDS: frozenset[int] = frozenset(int(c) for c in PC4SectionCommand)
+
+VERIFIED_SECTIONS_BY_CMD: dict[int, frozenset[int]] = {
+    int(PC4SectionCommand.PROGRAM): frozenset(int(s) for s in PC4ProgramSection),
+    int(PC4SectionCommand.MASTER): frozenset(int(s) for s in PC4MasterSection),
+    int(PC4SectionCommand.VAST_ALG): frozenset(int(s) for s in PC4VastAlgSection),
+    int(PC4SectionCommand.MULTI): frozenset(int(s) for s in PC4MultiSection),
+    int(PC4SectionCommand.FX_PRESET): frozenset({0x00}),
+    int(PC4SectionCommand.FX_CHAIN): frozenset(int(s) for s in PC4FXChainSection),
+}
+
+VERIFIED_DUMP_SEND_FLAGS: frozenset[int] = frozenset({0x00, 0x11})
+
+VERIFIED_FXBOX_COMMANDS: frozenset[PC4ControlCommand] = frozenset(
+    {
+        PC4ControlCommand.FXBOX_ENTER,
+        PC4ControlCommand.FXBOX_LEAVE,
+        PC4ControlCommand.FXBOX_INSERT,
+        PC4ControlCommand.FXBOX_DELETE,
+        PC4ControlCommand.FXBOX_BYPASS,
+        PC4ControlCommand.FXBOX_UNBYPASS,
+        PC4ControlCommand.FXBOX_CHANGE,
+    }
+)
+_VERIFIED_FXBOX_COMMAND_INTS: frozenset[int] = frozenset(int(c) for c in VERIFIED_FXBOX_COMMANDS)
+
 # Base sections whose response payload begins with 20 raw ASCII name bytes at [12..31]
 # followed by 7-bit LSB-first packed data starting at offset 32.
 NAMED_SECTIONS: frozenset[tuple[int, int]] = frozenset(
@@ -269,6 +296,10 @@ NAMED_NRPN_ALIASES: dict[str, PC4NrpnAddress] = {
         param_hi=0,
         param_lo=0x06,
     ),
+}
+
+# Flash-committing NRPN aliases kept separate from volatile Edit Buffer aliases
+FLASH_COMMIT_NRPN_ALIASES: dict[str, PC4NrpnAddress] = {
     "vast.alg.save": PC4NrpnAddress(
         space=int(PC4NrpnSpace.VAST_ALG),
         sub_block=0,
@@ -353,6 +384,39 @@ def decode_ascii_name(raw_name: bytes | bytearray) -> str:
     return head.decode("ascii", errors="replace").rstrip()
 
 
+def _check_verified_section_cmd(cmd: int | PC4SectionCommand) -> int:
+    c = _check_u7(cmd, "cmd")
+    if c not in VERIFIED_SECTION_COMMANDS:
+        raise ValueError(
+            f"Unverified PC4 section command 0x{c:02X}; must be a verified PC4SectionCommand "
+            f"({sorted(hex(x) for x in VERIFIED_SECTION_COMMANDS)})"
+        )
+    return c
+
+
+def _check_verified_section(cmd: int, section: int) -> int:
+    sec = _check_u7(section, "section")
+    allowed = VERIFIED_SECTIONS_BY_CMD[cmd]
+    if sec not in allowed:
+        if cmd == int(PC4SectionCommand.MASTER):
+            raise ValueError(f"Master table section must be 0..5, got {sec}")
+        raise ValueError(
+            f"Unverified section 0x{sec:02X} for PC4 cmd 0x{cmd:02X}; "
+            f"allowed sections: {sorted(hex(x) for x in allowed)}"
+        )
+    return sec
+
+
+def _check_verified_dump_send_flag(flag: int) -> int:
+    flg = _check_u7(flag, "flag")
+    if flg not in VERIFIED_DUMP_SEND_FLAGS:
+        raise ValueError(
+            f"Unverified Dump_Send flag 0x{flg:02X}; must be one of "
+            f"{sorted(hex(x) for x in VERIFIED_DUMP_SEND_FLAGS)}"
+        )
+    return flg
+
+
 def build_dump_request(
     cmd: int | PC4SectionCommand,
     object_id: int = 0,
@@ -363,14 +427,11 @@ def build_dump_request(
     device_id: int = PC4_DEFAULT_DEVICE_ID,
 ) -> bytes:
     """Build a verified 13-byte PC4 Dump_Request SysEx frame."""
-    c = _check_u7(cmd, "cmd")
+    c = _check_verified_section_cmd(cmd)
     moc = _check_mode_or_ch(mode_or_ch, c)
-    sec = _check_u7(section, "section")
+    sec = _check_verified_section(c, section)
     sub = _check_u7(sub_idx, "sub_idx")
     id_hi, id_lo = encode_u14_be(object_id)
-
-    if c == int(PC4SectionCommand.MASTER) and not 0 <= sec <= 5:
-        raise ValueError(f"Master table section must be 0..5, got {sec}")
 
     body = bytes([id_hi, id_lo, moc, sec, sub, 0x00])
     return build_pc4_frame(device_id, c, body)
@@ -389,15 +450,12 @@ def build_dump_send(
     device_id: int = PC4_DEFAULT_DEVICE_ID,
 ) -> bytes:
     """Build a PC4 Dump_Send SysEx frame (section write / Edit Buffer update / object commit)."""
-    c = _check_u7(cmd, "cmd")
+    c = _check_verified_section_cmd(cmd)
     moc = _check_mode_or_ch(mode_or_ch, c)
-    sec = _check_u7(section, "section")
+    sec = _check_verified_section(c, section)
     sub = _check_u7(sub_idx, "sub_idx")
-    flg = _check_u7(flag, "flag")
+    flg = _check_verified_dump_send_flag(flag)
     id_hi, id_lo = encode_u14_be(object_id)
-
-    if c == int(PC4SectionCommand.MASTER) and not 0 <= sec <= 5:
-        raise ValueError(f"Master table section must be 0..5, got {sec}")
 
     encoded_payload = bytearray()
     if name is not None:
@@ -529,6 +587,11 @@ def build_fxbox_command(
     *extra: int,
     device_id: int = PC4_DEFAULT_DEVICE_ID,
 ) -> bytes:
+    if isinstance(cmd, bool) or not isinstance(cmd, int) or int(cmd) not in _VERIFIED_FXBOX_COMMAND_INTS:
+        raise ValueError(
+            f"Unverified FX box command {cmd!r}; must be one of "
+            f"{sorted(c.name for c in VERIFIED_FXBOX_COMMANDS)}"
+        )
     ch = _check_channel(channel)
     box = _check_u7(box_idx, "box_idx")
     args = bytes([ch, box] + [_check_u7(x, "fxbox_arg") for x in extra])
@@ -712,13 +775,20 @@ def build_ksa_messages(
     return [bytes([status, cc, val]) for cc, val in pairs]
 
 
-def parse_nrpn_path(param_path: str, *, layer: int = 1) -> PC4NrpnAddress:
-    """Resolve either a named alias (e.g. 'system.mode') or raw 'nrpn:space:sub:page:hi:lo' path."""
+def parse_nrpn_path(
+    param_path: str,
+    *,
+    layer: int = 1,
+    allow_flash_commit: bool = False,
+) -> PC4NrpnAddress:
+    """Resolve either a named volatile alias (e.g. 'system.mode') or raw 'nrpn:space:sub:page:hi:lo'."""
     if isinstance(layer, bool) or not isinstance(layer, int):
         raise ValueError(f"layer must be an integer in 1..32, got {layer!r}")
     key = param_path.strip().lower()
     if key in NAMED_NRPN_ALIASES:
         return NAMED_NRPN_ALIASES[key]
+    if allow_flash_commit and key in FLASH_COMMIT_NRPN_ALIASES:
+        return FLASH_COMMIT_NRPN_ALIASES[key]
     if key.startswith("nrpn:"):
         parts = key.split(":")[1:]
         if len(parts) == 4:

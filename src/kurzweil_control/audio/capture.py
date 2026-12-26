@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -22,6 +23,9 @@ from kurzweil_control.audio.devices import (
 _EPS = 1e-12
 CLIPPING_THRESHOLD_DBFS = -0.5
 LOW_SNR_THRESHOLD_DB = 15.0
+MAX_CAPTURE_DURATION_S = 60.0
+MIN_SAMPLE_RATE_HZ = 8000
+MAX_SAMPLE_RATE_HZ = 192000
 
 
 class AudioCaptureError(RuntimeError):
@@ -161,6 +165,10 @@ class CapturedAudio:
     def save_wav(self, path: str | Path, subtype: str = "FLOAT") -> Path:
         """Write captured audio to a WAV file (defaults to 32-bit float WAV)."""
         out_path = Path(path)
+        if out_path.is_symlink():
+            raise ValueError(f"Refusing to write WAV to symlink target: {out_path}")
+        if out_path.exists() and out_path.is_dir():
+            raise ValueError(f"Refusing to write WAV to a directory: {out_path}")
         out_path.parent.mkdir(parents=True, exist_ok=True)
         sf.write(str(out_path), np.asarray(self.samples, dtype=np.float32), self.sample_rate, subtype=subtype)
         return out_path
@@ -214,6 +222,15 @@ class AudioCaptureEngine:
         self.force_stereo = bool(force_stereo)
         self._stream_factory = stream_factory or sd.InputStream
 
+        if self._sample_rate_spec != "auto" and (
+            isinstance(self._sample_rate_spec, bool)
+            or not (MIN_SAMPLE_RATE_HZ <= int(self._sample_rate_spec) <= MAX_SAMPLE_RATE_HZ)
+        ):
+            raise ValueError(
+                f"sample_rate must be in {MIN_SAMPLE_RATE_HZ}..{MAX_SAMPLE_RATE_HZ}, "
+                f"got {self._sample_rate_spec!r}"
+            )
+
         # Validate channel specification eagerly
         self.input_channels: tuple[int, ...] = parse_input_channels(
             input_channels,
@@ -241,12 +258,17 @@ class AudioCaptureEngine:
         self,
         duration_s: float,
         *,
+        max_duration_s: float = MAX_CAPTURE_DURATION_S,
         check_tcc: bool = True,
         metadata: dict[str, Any] | None = None,
     ) -> CapturedAudio:
         """Record a fixed duration of audio from the configured L/R channels."""
-        if duration_s <= 0:
-            raise ValueError(f"duration_s must be positive, got {duration_s}")
+        if not math.isfinite(max_duration_s) or max_duration_s <= 0:
+            raise ValueError(f"max_duration_s must be finite and positive, got {max_duration_s}")
+        if not math.isfinite(duration_s) or duration_s <= 0 or duration_s > max_duration_s:
+            raise ValueError(
+                f"duration_s must be finite and in (0, {max_duration_s}], got {duration_s}"
+            )
 
         dev, sr, channels = self.resolve()
         max_ch = max(channels)
@@ -307,6 +329,7 @@ class AudioCaptureEngine:
         tail_threshold_db: float = 6.0,
         silence_hold_s: float = 0.2,
         min_tail_s: float = 0.25,
+        max_duration_s: float = MAX_CAPTURE_DURATION_S,
         check_tcc: bool = True,
         metadata: dict[str, Any] | None = None,
     ) -> CapturedAudio:
@@ -319,10 +342,22 @@ class AudioCaptureEngine:
            `max(noise_floor_dbfs + tail_threshold_db, -65.0)` for `silence_hold_s` (after at least
            `min_tail_s`), or until `max_tail_s` is reached.
         """
-        if hold_s < 0:
-            raise ValueError(f"hold_s must be non-negative, got {hold_s}")
-        if pre_roll_s < 0 or max_tail_s < 0:
-            raise ValueError("pre_roll_s and max_tail_s must be non-negative.")
+        if not math.isfinite(max_duration_s) or max_duration_s <= 0:
+            raise ValueError(f"max_duration_s must be finite and positive, got {max_duration_s}")
+        if not math.isfinite(hold_s) or hold_s < 0 or hold_s > max_duration_s:
+            raise ValueError(
+                f"hold_s must be finite and in [0, {max_duration_s}], got {hold_s}"
+            )
+        if not math.isfinite(pre_roll_s) or pre_roll_s < 0 or pre_roll_s > max_duration_s:
+            raise ValueError(
+                f"pre_roll_s must be finite and in [0, {max_duration_s}], got {pre_roll_s}"
+            )
+        if not math.isfinite(max_tail_s) or max_tail_s < 0 or max_tail_s > max_duration_s:
+            raise ValueError(
+                f"max_tail_s must be finite and in [0, {max_duration_s}], got {max_tail_s}"
+            )
+        if not math.isfinite(min_tail_s) or min_tail_s < 0 or not math.isfinite(silence_hold_s) or silence_hold_s < 0:
+            raise ValueError("min_tail_s and silence_hold_s must be finite and non-negative.")
 
         dev, sr, channels = self.resolve()
         max_ch = max(channels)
