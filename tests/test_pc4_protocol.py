@@ -612,6 +612,74 @@ def test_verifier_regressions_write_commit_bools_omni_and_rejected() -> None:
         rej_adapter.is_slot_empty("program", 4900)
 
 
+def test_flag_0x11_safety_guard_and_commit_edit_buffer_program() -> None:
+    transport, adapter = _make_mock_pc4()
+    transport.clear_history()
+
+    # flag=0x11 (Write_Prog_Obj commit) with mode_or_ch=0 MUST be gated by SafetyGuard!
+    with pytest.raises(FactoryOverwriteError):
+        adapter.write_object_section(
+            PC4SectionCommand.PROGRAM,
+            1,
+            PC4ProgramSection.COMMON,
+            b"",
+            mode_or_ch=0,
+            flag=0x11,
+            name="Illegal",
+        )
+    with pytest.raises(FactoryOverwriteError):
+        adapter.write_object_section(
+            PC4SectionCommand.PROGRAM,
+            4095,
+            PC4ProgramSection.COMMON,
+            b"",
+            mode_or_ch=0,
+            flag=0x11,
+            name="Illegal",
+        )
+    with pytest.raises(OccupiedSlotError):
+        adapter.write_object_section(
+            PC4SectionCommand.PROGRAM,
+            4121,
+            PC4ProgramSection.COMMON,
+            b"",
+            mode_or_ch=0,
+            flag=0x11,
+            name="Overwrite",
+        )
+
+    # commit_edit_buffer_program enforces Factory, occupied User, and channel bounds
+    with pytest.raises(FactoryOverwriteError):
+        adapter.commit_edit_buffer_program(1, "Illegal", channel=0)
+    with pytest.raises(OccupiedSlotError):
+        adapter.commit_edit_buffer_program(4121, "Overwrite", channel=8)
+    with pytest.raises(OutOfBoundsError):
+        adapter.commit_edit_buffer_program(4900, "BadCh", channel=16)
+    with pytest.raises(OutOfBoundsError):
+        adapter.commit_edit_buffer_program(4900, "BoolCh", channel=True)  # type: ignore[arg-type]
+    assert transport.sent_messages == []
+
+    # Empty scratch slot 4900 on channel 8 emits exact 33-byte Write_Prog_Obj frame
+    adapter.commit_edit_buffer_program(4900, "AI_TEST_TMP", channel=8)
+    expected_name = b"AI_TEST_TMP".ljust(20, b"\x00")
+    expected_frame = (
+        bytes.fromhex("F0 07 46 01 00 02 26 24 08 00 00 11") + expected_name + b"\xf7"
+    )
+    assert len(expected_frame) == 33
+    assert transport.sent_messages == [expected_frame]
+    assert 4900 in adapter.safety.occupied_ids
+
+    # Second commit to now-occupied 4900 is blocked without explicit allow_overwrite_id
+    with pytest.raises(OccupiedSlotError):
+        adapter.commit_edit_buffer_program(4900, "AI_TEST_2", channel=8)
+
+    # Explicit override works for occupied slot
+    transport.clear_history()
+    adapter.commit_edit_buffer_program(4121, "Approved", channel=4, allow_overwrite_id=4121)
+    assert len(transport.sent_messages) == 1
+    assert transport.sent_messages[0][:12] == bytes.fromhex("F0 07 46 01 00 02 20 19 04 00 00 11")
+
+
 def test_adapter_send_dx7_sysex_validation() -> None:
     transport, adapter = _make_mock_pc4()
     voice = FmPatch.init_sine(name="E.PIANO 1")
