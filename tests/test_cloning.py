@@ -1,0 +1,359 @@
+"""Offline unit tests for Stage 0 isolation, timbre feature extraction, metrics, artifacts, and HIL cloning loop."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import soundfile as sf
+from scipy import signal
+
+from kurzweil_control.cloning import (
+    CloningDependencyError,
+    CloningSession,
+    ParameterSpec,
+    compare_audio,
+    extract_midi_stimulus,
+    extract_timbre_profile,
+    generate_iteration_artifacts,
+    prepare_target,
+    separate_stems,
+)
+
+# ---------------------------------------------------------------------------
+# Deterministic synthetic sound generators
+# ---------------------------------------------------------------------------
+
+
+def _synth_vast_saw_lpf(
+    sr: int = 24000,
+    f0: float = 261.6256,
+    duration_s: float = 1.2,
+    attack_s: float = 0.008,
+    cutoff_start_hz: float = 4800.0,
+    cutoff_sustain_hz: float = 1200.0,
+    release_start_s: float = 0.8,
+) -> np.ndarray:
+    """Band-limited additive sawtooth with time-varying low-pass filter sweep (2-stage crossfade)."""
+    n = int(sr * duration_s)
+    t = np.arange(n, dtype=np.float64) / float(sr)
+    saw = np.zeros(n, dtype=np.float64)
+    for k in range(1, 28):
+        fk = k * f0
+        if fk >= 0.45 * sr:
+            break
+        saw += ((-1.0) ** (k + 1)) * (1.0 / k) * np.sin(2.0 * np.pi * fk * t)
+    saw /= np.max(np.abs(saw)) + 1e-12
+
+    # Filter bright vs dark and morph using exponential filter envelope
+    sos_hi = signal.butter(4, min(cutoff_start_hz / (0.5 * sr), 0.95), btype="lowpass", output="sos")
+    sos_lo = signal.butter(4, min(cutoff_sustain_hz / (0.5 * sr), 0.95), btype="lowpass", output="sos")
+    y_hi = signal.sosfilt(sos_hi, saw)
+    y_lo = signal.sosfilt(sos_lo, saw)
+    f_env = np.exp(-t / 0.14)
+    y = f_env * y_hi + (1.0 - f_env) * y_lo
+
+    # ADSR envelope
+    amp = np.ones(n, dtype=np.float64)
+    att_n = max(1, int(attack_s * sr))
+    amp[:att_n] = np.linspace(0.0, 1.0, att_n)
+    rel_idx = int(release_start_s * sr)
+    if rel_idx < n:
+        amp[rel_idx:] = np.exp(-(t[rel_idx:] - t[rel_idx]) / 0.09)
+    y = (0.5 * y * amp).astype(np.float32)
+    return np.column_stack([y, y])
+
+
+def _synth_fm_bell(sr: int = 24000, f0: float = 261.6256, duration_s: float = 1.2) -> np.ndarray:
+    """Classic 2-operator inharmonic FM bell (C:M = 1 : sqrt(2)) producing Bessel sidebands."""
+    n = int(sr * duration_s)
+    t = np.arange(n, dtype=np.float64) / float(sr)
+    mod_freq = f0 * np.sqrt(2.0)
+    mod_index = 4.5 * np.exp(-t / 0.25)
+    y = np.sin(2.0 * np.pi * f0 * t + mod_index * np.sin(2.0 * np.pi * mod_freq * t))
+    env = (1.0 - np.exp(-t / 0.003)) * np.exp(-t / 0.35)
+    sig = (0.5 * y * env).astype(np.float32)
+    return np.column_stack([sig, sig])
+
+
+def _synth_stereo_chorused_pad(sr: int = 24000, f0: float = 220.0, duration_s: float = 1.5) -> np.ndarray:
+    """Slow-attack stereo chorused pad with L/R detune + modulated phase + long decay tail."""
+    n = int(sr * duration_s)
+    t = np.arange(n, dtype=np.float64) / float(sr)
+    lfo = np.sin(2.0 * np.pi * 0.8 * t)
+
+    left = np.zeros(n, dtype=np.float64)
+    right = np.zeros(n, dtype=np.float64)
+    for k in range(1, 10):
+        amp_k = 1.0 / (k**1.5)
+        left += amp_k * np.sin(2.0 * np.pi * k * (f0 * 0.996) * t + 0.9 * k * lfo)
+        right += amp_k * np.sin(2.0 * np.pi * k * (f0 * 1.004) * t - 0.9 * k * lfo + 1.2)
+
+    att_n = int(0.22 * sr)
+    env = np.ones(n, dtype=np.float64)
+    env[:att_n] = np.linspace(0.0, 1.0, att_n)
+    rel_idx = int(0.95 * sr)
+    env[rel_idx:] = np.exp(-(t[rel_idx:] - t[rel_idx]) / 0.28)
+
+    left = (0.35 * left * env).astype(np.float32)
+    right = (0.35 * right * env).astype(np.float32)
+    return np.column_stack([left, right])
+
+
+def _synth_vibrato_lead(sr: int = 24000, f0: float = 440.0, duration_s: float = 1.2) -> np.ndarray:
+    """Harmonic lead with 5.5 Hz, ±35 cents pitch vibrato."""
+    n = int(sr * duration_s)
+    t = np.arange(n, dtype=np.float64) / float(sr)
+    vib_rate = 5.5
+    depth_ratio = 2.0 ** (35.0 / 1200.0) - 1.0  # ~35 cents
+    inst_phase = 2.0 * np.pi * f0 * (t - (depth_ratio / (2.0 * np.pi * vib_rate)) * np.cos(2.0 * np.pi * vib_rate * t))
+    y = np.sin(inst_phase) + 0.4 * np.sin(2.0 * inst_phase) + 0.25 * np.sin(3.0 * inst_phase)
+    y = (0.35 * y).astype(np.float32)
+    return np.column_stack([y, y])
+
+
+# ---------------------------------------------------------------------------
+# Feature Extraction Tests
+# ---------------------------------------------------------------------------
+
+
+def test_extract_timbre_profile_distinguishes_vast_fm_and_stereo_pad() -> None:
+    sr = 24000
+    saw_prof = extract_timbre_profile(_synth_vast_saw_lpf(sr=sr), sr, hold_s=0.8)
+    fm_prof = extract_timbre_profile(_synth_fm_bell(sr=sr), sr, hold_s=0.8)
+    pad_prof = extract_timbre_profile(_synth_stereo_chorused_pad(sr=sr), sr, hold_s=0.95)
+    vib_prof = extract_timbre_profile(_synth_vibrato_lead(sr=sr), sr, hold_s=1.0)
+
+    # Sawtooth VA with LPF sweep
+    assert saw_prof.engine.predicted_engine == "vast_va"
+    assert saw_prof.adsr.attack_ms < 40.0
+    assert saw_prof.spectral.centroid_hz_attack > saw_prof.spectral.centroid_hz_sustain
+    assert saw_prof.stereo_fx.stereo_width < 0.05
+
+    # FM Bell (high non-integer Bessel sidebands -> fm_6op)
+    assert fm_prof.engine.non_integer_sideband_ratio > 0.4
+    assert fm_prof.engine.predicted_engine == "fm_6op"
+
+    # Stereo Chorused Pad (slow attack + wide stereo + chorus detected + reverb/release tail)
+    assert pad_prof.adsr.attack_ms > 100.0
+    assert pad_prof.stereo_fx.stereo_width > 0.35
+    assert pad_prof.stereo_fx.chorus_detected is True
+    assert pad_prof.stereo_fx.reverb_rt60_s > 0.5
+
+    # Vibrato Lead (detects ~5.5 Hz pitch modulation)
+    assert abs(vib_prof.pitch_mod.vibrato_rate_hz - 5.5) < 1.2
+    assert vib_prof.pitch_mod.vibrato_depth_cents > 12.0
+
+
+# ---------------------------------------------------------------------------
+# Isolation & MIDI Probe Stimulus Tests
+# ---------------------------------------------------------------------------
+
+
+def test_isolate_and_midi_stimulus_extraction(tmp_path: Path) -> None:
+    sr = 24000
+    saw = _synth_vast_saw_lpf(sr=sr, f0=261.6256, duration_s=1.0)
+    src_wav = tmp_path / "target_c4.wav"
+    sf.write(str(src_wav), saw, sr, subtype="FLOAT")
+
+    stim = extract_midi_stimulus(saw, sr)
+    assert stim.primary_note == 60  # Middle C
+    assert "C4" in stim.note_names
+    assert abs(stim.tuning_offset_cents) < 15.0
+    assert 0.5 <= stim.duration_s <= 1.2
+
+    iso = prepare_target(src_wav, tmp_path / "out", separate_backend="none", target_sr=sr)
+    assert Path(iso.isolated_wav_path).exists()
+    assert iso.stimulus.primary_note == 60
+
+
+def test_separate_stems_missing_dependency_message(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dummy = tmp_path / "song.wav"
+    sf.write(str(dummy), np.zeros((1024, 2), dtype=np.float32), 24000)
+
+    import builtins
+
+    real_import = builtins.__import__
+
+    def _block_roformer(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name.startswith("audio_separator"):
+            raise ImportError("mocked missing audio_separator")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _block_roformer)
+    with pytest.raises(CloningDependencyError, match="uv sync --extra cloning"):
+        separate_stems(dummy, tmp_path / "stems", backend="roformer")
+
+
+# ---------------------------------------------------------------------------
+# Comparison Metrics & Multimodal Artifacts
+# ---------------------------------------------------------------------------
+
+
+def test_compare_audio_self_vs_mismatch_and_diagnostics() -> None:
+    sr = 24000
+    target = _synth_vast_saw_lpf(sr=sr, cutoff_start_hz=4500.0, cutoff_sustain_hz=2000.0, attack_s=0.008)
+    dark_slow = _synth_vast_saw_lpf(sr=sr, cutoff_start_hz=600.0, cutoff_sustain_hz=450.0, attack_s=0.14)
+
+    rep_self = compare_audio(target, target, sr, hold_s=0.8)
+    rep_diff = compare_audio(target, dark_slow, sr, hold_s=0.8)
+
+    assert rep_self.similarity_score > 96.0
+    assert rep_self.losses.mr_stft_total < 0.05
+    assert rep_diff.similarity_score < rep_self.similarity_score - 15.0
+    assert any("attack too slow" in d.lower() for d in rep_diff.diagnostics)
+    assert any("too dark" in d.lower() for d in rep_diff.diagnostics)
+
+
+def test_generate_iteration_artifacts_writes_wav_ab_png_and_json(tmp_path: Path) -> None:
+    sr = 24000
+    target = _synth_vast_saw_lpf(sr=sr, cutoff_sustain_hz=1800.0, duration_s=0.7)
+    cand = _synth_vast_saw_lpf(sr=sr, cutoff_sustain_hz=1000.0, duration_s=0.7)
+
+    artifacts, report = generate_iteration_artifacts(target, cand, sr, tmp_path, iteration=1, hold_s=0.5)
+
+    pc4_wav = Path(artifacts.pc4_wav)
+    ab_wav = Path(artifacts.ab_wav)
+    png_path = Path(artifacts.compare_png)
+    json_path = Path(artifacts.metrics_json)
+
+    assert pc4_wav.exists() and pc4_wav.stat().st_size > 1000
+    assert ab_wav.exists() and ab_wav.stat().st_size > pc4_wav.stat().st_size
+    assert png_path.exists() and png_path.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+    assert json_path.exists()
+
+    ab_data, ab_sr = sf.read(str(ab_wav))
+    assert ab_sr == sr
+    assert ab_data.ndim == 2 and ab_data.shape[1] == 2
+    assert ab_data.shape[0] > target.shape[0] * 1.8
+
+    parsed = json.loads(json_path.read_text(encoding="utf-8"))
+    assert parsed["similarity_score"] == report.similarity_score
+
+
+# ---------------------------------------------------------------------------
+# 4-Phase Closed-Loop CloningSession & Continuous Optimizer Tests
+# ---------------------------------------------------------------------------
+
+
+def test_cloning_session_full_four_phase_loop(tmp_path: Path) -> None:
+    sr = 24000
+    true_cutoff = 2400.0
+    target = _synth_vast_saw_lpf(sr=sr, cutoff_start_hz=3200.0, cutoff_sustain_hz=true_cutoff, duration_s=0.6, release_start_s=0.4)
+
+    session_dir = tmp_path / "run_01"
+    session = CloningSession.from_array(session_dir, target, sr, scratch_slot=4901)
+    assert session.config.scratch_slot == 4901
+
+    # Phase A: Factory Batch Audition should rank closer saw higher than FM bell
+    def _factory_probe(prog_id: int, stim: object) -> np.ndarray:
+        del stim
+        if prog_id == 100:
+            return _synth_fm_bell(sr=sr, duration_s=0.6)
+        return _synth_vast_saw_lpf(sr=sr, cutoff_start_hz=2800.0, cutoff_sustain_hz=1500.0, duration_s=0.6, release_start_s=0.4)
+
+    audition = session.audition_factory_programs([(100, "DX Bell"), (200, "Warm Saw")], _factory_probe)
+    assert audition.best_program_id == 200
+    assert len(audition.ranked) == 2
+
+    # Phase B: Single iteration + reload persistence + checkpoint lookup
+    rec, _ = session.run_single_iteration(
+        {"cutoff_hz": 1800.0},
+        lambda p, _s: _synth_vast_saw_lpf(sr=sr, cutoff_start_hz=3200.0, cutoff_sustain_hz=p["cutoff_hz"], duration_s=0.6, release_start_s=0.4),
+        label="manual_cutoff_bump",
+    )
+    assert rec.iteration == 3
+
+    reloaded = CloningSession(session_dir)
+    assert len(reloaded.history) == 3
+    assert reloaded.get_checkpoint(3).params["cutoff_hz"] == 1800.0
+
+    # Phase C: Continuous Optimization starting far away (550 Hz) should move toward 2400 Hz
+    specs = [ParameterSpec(name="cutoff_hz", min_val=400.0, max_val=4500.0, initial=550.0, step=450.0)]
+    opt = reloaded.optimize_parameters(
+        specs,
+        lambda p, _s: _synth_vast_saw_lpf(
+            sr=sr,
+            cutoff_start_hz=3200.0,
+            cutoff_sustain_hz=p["cutoff_hz"],
+            duration_s=0.6,
+            release_start_s=0.4,
+        ),
+        method="coordinate",
+        max_trials=10,
+    )
+    assert opt.best_loss < opt.trials[0].loss
+    assert abs(opt.best_params["cutoff_hz"] - true_cutoff) < abs(550.0 - true_cutoff)
+    assert reloaded.best_iteration() is not None
+
+    # Phase D: Multi-register & multi-velocity verification sweep
+    def _verify_play(note: int, vel: int, dur_s: float) -> np.ndarray:
+        f0 = float(440.0 * (2.0 ** ((note - 69) / 12.0)))
+        gain = 0.25 + 0.65 * (vel / 127.0)
+        cutoff = 900.0 + 25.0 * vel
+        return _synth_vast_saw_lpf(sr=sr, f0=f0, cutoff_start_hz=cutoff + 600.0, cutoff_sustain_hz=cutoff, duration_s=dur_s, release_start_s=dur_s * 0.7) * gain
+
+    sweep = reloaded.verify_register_velocity(_verify_play, notes=(48, 60, 72), velocities=(55, 110), duration_s=0.4)
+    assert len(sweep.cells) == 6
+    assert sweep.velocity_brightness_monotonic is True
+    assert all(Path(c.wav_path).exists() for c in sweep.cells)
+
+
+# ---------------------------------------------------------------------------
+# Edge-case guards: ParameterSpec bounds, silent/short/mono DSP stability
+# ---------------------------------------------------------------------------
+
+
+def _assert_all_finite(obj: Any) -> None:
+    if isinstance(obj, float):
+        assert np.isfinite(obj), f"Non-finite float encountered: {obj}"
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _assert_all_finite(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            _assert_all_finite(item)
+
+
+def test_parameter_spec_rejects_inverted_bounds_and_nonpositive_step() -> None:
+    with pytest.raises(ValueError, match="min_val"):
+        ParameterSpec(name="cutoff", min_val=100.0, max_val=50.0, initial=75.0)
+    with pytest.raises(ValueError, match="step"):
+        ParameterSpec(name="cutoff", min_val=0.0, max_val=100.0, initial=50.0, step=0.0)
+
+
+@pytest.mark.parametrize(
+    ("length", "is_silent", "is_mono"),
+    [
+        (0, True, False),
+        (0, True, True),
+        (4096, True, False),
+        (50, False, True),
+        (50, True, True),
+        (1000, False, True),
+        (1000, False, False),
+    ],
+)
+def test_features_stimulus_and_compare_edge_cases_at_48khz(
+    length: int,
+    is_silent: bool,
+    is_mono: bool,
+) -> None:
+    sr = 48000
+    t = np.arange(length, dtype=np.float32) / float(sr)
+    wave = np.zeros(length, dtype=np.float32) if is_silent else (0.3 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    audio = wave if is_mono else np.column_stack([wave, wave])
+
+    prof = extract_timbre_profile(audio, sr)
+    _assert_all_finite(prof.model_dump())
+
+    stim = extract_midi_stimulus(audio, sr)
+    _assert_all_finite(stim.model_dump())
+
+    rep = compare_audio(audio, audio, sr)
+    _assert_all_finite(rep.model_dump())
+    assert 0.0 <= rep.similarity_score <= 100.0
+
