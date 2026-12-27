@@ -21,6 +21,7 @@ from kurzweil_control.models import (
     ZoneArpConfig,
     ZoneControllerRoute,
 )
+from kurzweil_control.models.program import _format_yaml_scalar, dump_yaml_lines
 
 
 def test_vast_layer_validation() -> None:
@@ -169,3 +170,42 @@ def test_multi_zones_solo_mute_and_diff() -> None:
 
     with pytest.raises(ValidationError):
         Multi(zones=[MultiZone(zone_number=1), MultiZone(zone_number=1)])
+
+
+def test_yaml_serializer_quotes_non_identifier_keys_and_special_scalars() -> None:
+    """L-05: Quote non-identifier dict keys, escape \\r, and quote reserved/indicator YAML values."""
+    data = {
+        "normal_key": "Analog Brass",
+        "bad: key": "val\r\nline2",
+        "true": "true",
+        "123": "null",
+        "- dash": "- item",
+        "a\nb": "*alias",
+        "nested": {
+            "bracket": "[1, 2]",
+            "brace": "{a: 1}",
+            "anchor": "&ref",
+            "tag": "!custom",
+            "bool_str": "false",
+            "tilde": "~",
+        },
+    }
+    yaml_text = "\n".join(dump_yaml_lines(data))
+    assert "normal_key: Analog Brass" in yaml_text
+    assert '"bad: key": "val\\r\\nline2"' in yaml_text
+    assert '"true": "true"' in yaml_text
+    assert '"123": "null"' in yaml_text
+    assert '"- dash": "- item"' in yaml_text
+    assert '"a\\nb": "*alias"' in yaml_text
+    assert 'bracket: "[1, 2]"' in yaml_text
+    assert 'brace: "{a: 1}"' in yaml_text
+    assert 'anchor: "&ref"' in yaml_text
+    assert 'tag: "!custom"' in yaml_text
+    assert 'bool_str: "false"' in yaml_text
+    assert 'tilde: "~"' in yaml_text
+
+    # Direct scalar checks
+    assert _format_yaml_scalar("a\rb") == '"a\\rb"'
+    assert _format_yaml_scalar("yes") == '"yes"'
+    assert _format_yaml_scalar(True) == "true"
+    assert _format_yaml_scalar(None) == "null"

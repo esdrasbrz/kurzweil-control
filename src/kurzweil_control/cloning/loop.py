@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import tempfile
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -31,6 +34,8 @@ from kurzweil_control.cloning.visualize import (
     IterationArtifacts,
     generate_iteration_artifacts,
 )
+
+MAX_SESSION_JSON_BYTES = 16 * 1024 * 1024  # 16 MiB
 
 
 class SessionConfig(BaseModel):
@@ -223,22 +228,71 @@ class CloningSession:
         session._save()
         return session
 
+    def _validate_session_target_path(self) -> Path:
+        root_resolved = self.root.resolve()
+        target_resolved = Path(self.config.target_wav_path).expanduser().resolve()
+        if not target_resolved.is_relative_to(root_resolved):
+            raise ValueError(
+                f"Refusing to access target_wav_path {self.config.target_wav_path!r}: "
+                f"resolves outside session directory {root_resolved}"
+            )
+        return target_resolved
+
+    def _read_bounded_json_text(self, path: Path) -> str:
+        root_resolved = self.root.resolve()
+        resolved = path.resolve()
+        if not resolved.is_relative_to(root_resolved):
+            raise ValueError(
+                f"Refusing to read session file outside session directory: {path}"
+            )
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Session file not found: {path}")
+        size = resolved.stat().st_size
+        if size > MAX_SESSION_JSON_BYTES:
+            raise ValueError(
+                f"Session file {path.name} is too large ({size} bytes; max {MAX_SESSION_JSON_BYTES} bytes)."
+            )
+        return resolved.read_text(encoding="utf-8")
+
     def _load(self) -> None:
-        self.config = SessionConfig.model_validate_json(self.config_path.read_text(encoding="utf-8"))
+        self.config = SessionConfig.model_validate_json(
+            self._read_bounded_json_text(self.config_path)
+        )
+        self._validate_session_target_path()
         self.target_profile = TimbreProfile.model_validate_json(
-            self.target_profile_path.read_text(encoding="utf-8")
+            self._read_bounded_json_text(self.target_profile_path)
         )
         if self.history_path.exists():
-            raw = json.loads(self.history_path.read_text(encoding="utf-8"))
+            raw = json.loads(self._read_bounded_json_text(self.history_path))
             self.history = [IterationRecord.model_validate(item) for item in raw]
         else:
             self.history = []
 
     @staticmethod
     def _atomic_write_text(path: Path, content: str) -> None:
-        tmp = path.with_name(f".{path.name}.tmp")
-        tmp.write_text(content, encoding="utf-8")
-        tmp.replace(path)
+        if path.is_symlink():
+            raise ValueError(f"Refusing to overwrite symlink: {path}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=path.parent,
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp_path = Path(fh.name)
+                fh.write(content)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
 
     def _save(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
@@ -256,7 +310,8 @@ class CloningSession:
     @property
     def target_audio(self) -> np.ndarray:
         if self._target_audio is None:
-            audio, _ = load_audio(self.config.target_wav_path, target_sr=self.config.sample_rate)
+            target_path = self._validate_session_target_path()
+            audio, _ = load_audio(target_path, target_sr=self.config.sample_rate)
             self._target_audio = audio
         return self._target_audio
 

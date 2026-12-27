@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+import tempfile
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
@@ -12,6 +14,23 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 DEFAULT_CONFIG_DIR = Path.home() / ".config" / "kurzweil-control"
 DEFAULT_CONFIG_FILE = DEFAULT_CONFIG_DIR / "config.toml"
+MAX_CONFIG_BYTES = 1024 * 1024  # 1 MiB
+
+_TOML_ESCAPES: dict[str, str] = {
+    "\\": "\\\\",
+    '"': '\\"',
+    "\b": "\\b",
+    "\t": "\\t",
+    "\n": "\\n",
+    "\f": "\\f",
+    "\r": "\\r",
+}
+
+
+def _reject_control_chars(value: str, field_name: str) -> str:
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ValueError(f"{field_name} cannot contain control characters")
+    return value
 
 
 def parse_channel_spec(spec: str | tuple[int, ...] | list[int]) -> tuple[int, ...]:
@@ -43,6 +62,16 @@ class MidiConfig(BaseModel):
     sysex_device_id: int = Field(default=0, ge=0, le=127)
     model: str = "pc4"
 
+    @field_validator("port")
+    @classmethod
+    def _validate_port(cls, value: str) -> str:
+        return _reject_control_chars(value, "midi.port")
+
+    @field_validator("model")
+    @classmethod
+    def _validate_model(cls, value: str) -> str:
+        return _reject_control_chars(value, "midi.model")
+
 
 class AudioConfig(BaseModel):
     """CoreAudio loopback capture defaults."""
@@ -50,6 +79,11 @@ class AudioConfig(BaseModel):
     device: str = "Studio 68c"
     input_channels: tuple[int, ...] = (3, 4)
     sample_rate: int | Literal["auto"] = "auto"
+
+    @field_validator("device")
+    @classmethod
+    def _validate_device(cls, value: str) -> str:
+        return _reject_control_chars(value, "audio.device")
 
     @field_validator("input_channels", mode="before")
     @classmethod
@@ -84,7 +118,7 @@ class SafetyConfig(BaseModel):
     factory_id_limit: int = Field(default=4096, ge=4096, le=16383)
     scratch_id_min: int = Field(default=4900, ge=4096, le=16383)
     scratch_id_max: int = Field(default=4999, ge=4096, le=16383)
-    allow_overwrite_occupied: bool = False
+    allow_overwrite_occupied: Literal[False] = False
 
     @model_validator(mode="after")
     def _validate_scratch_bounds(self) -> SafetyConfig:
@@ -135,16 +169,15 @@ class AppConfig(BaseModel):
 
 
 def _escape_toml_str(value: str) -> str:
-    return value.replace("\\", "\\\\").replace('"', '\\"')
-
-
-def _parse_bool(value: str) -> bool:
-    normalized = value.strip().lower()
-    if normalized in {"1", "true", "yes", "on"}:
-        return True
-    if normalized in {"0", "false", "no", "off"}:
-        return False
-    raise ValueError(f"Invalid boolean environment value: {value!r}")
+    out: list[str] = []
+    for ch in value:
+        if ch in _TOML_ESCAPES:
+            out.append(_TOML_ESCAPES[ch])
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\u{ord(ch):04X}")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def _parse_scratch_range(value: str) -> tuple[int, int]:
@@ -175,6 +208,12 @@ def load_config(
 
     raw_data: dict[str, dict[str, object]] = {}
     if config_path.is_file():
+        file_size = config_path.stat().st_size
+        if file_size > MAX_CONFIG_BYTES:
+            raise ValueError(
+                f"Config file {config_path} exceeds maximum allowed size "
+                f"({file_size} > {MAX_CONFIG_BYTES} bytes)"
+            )
         with config_path.open("rb") as fh:
             loaded = tomllib.load(fh)
         for section in ("midi", "audio", "safety"):
@@ -207,17 +246,38 @@ def load_config(
         safety["scratch_id_min"] = int(environ["KURZWEIL_SCRATCH_ID_MIN"])
     if "KURZWEIL_SCRATCH_ID_MAX" in environ:
         safety["scratch_id_max"] = int(environ["KURZWEIL_SCRATCH_ID_MAX"])
-    if "KURZWEIL_ALLOW_OVERWRITE_OCCUPIED" in environ:
-        safety["allow_overwrite_occupied"] = _parse_bool(
-            environ["KURZWEIL_ALLOW_OVERWRITE_OCCUPIED"]
-        )
 
     return AppConfig.model_validate(raw_data)
 
 
 def save_config(config: AppConfig, path: Path | str | None = None) -> Path:
-    """Persist configuration as TOML, creating parent directories if needed."""
+    """Persist configuration atomically as TOML with restrictive file permissions."""
     config_path = Path(path).expanduser() if path is not None else default_config_path()
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    config_path.write_text(config.to_toml(), encoding="utf-8")
+    parent = config_path.parent
+    created_parent = not parent.exists()
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if created_parent:
+        with contextlib.suppress(OSError):
+            os.chmod(parent, 0o700)
+
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent,
+            prefix=f".{config_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_fh:
+            tmp_path = tmp_fh.name
+            os.chmod(tmp_path, 0o600)
+            tmp_fh.write(config.to_toml())
+            tmp_fh.flush()
+        os.replace(tmp_path, config_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
     return config_path

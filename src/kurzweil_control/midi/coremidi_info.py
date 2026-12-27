@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import ctypes
 import sys
+import threading
 from dataclasses import dataclass
 from typing import Literal
 
 _K_CF_STRING_ENCODING_UTF8 = 0x08000100
+_MAX_CFSTRING_BUFFER_BYTES = 65536  # 64 KiB cap
 
 
 @dataclass(frozen=True)
@@ -42,6 +44,15 @@ class _CoreMidiBindings:
             ctypes.c_uint32,
         ]
         self.cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+
+        self.cf.CFStringGetLength.argtypes = [ctypes.c_void_p]
+        self.cf.CFStringGetLength.restype = ctypes.c_long
+
+        self.cf.CFStringGetMaximumSizeForEncoding.argtypes = [
+            ctypes.c_long,
+            ctypes.c_uint32,
+        ]
+        self.cf.CFStringGetMaximumSizeForEncoding.restype = ctypes.c_long
 
         self.cf.CFStringGetCString.argtypes = [
             ctypes.c_void_p,
@@ -90,8 +101,17 @@ class _CoreMidiBindings:
     def _cf_to_py_str(self, cf_ref: int) -> str:
         if not cf_ref:
             return ""
-        buf = ctypes.create_string_buffer(512)
-        ok = self.cf.CFStringGetCString(cf_ref, buf, len(buf), _K_CF_STRING_ENCODING_UTF8)
+        length = int(self.cf.CFStringGetLength(cf_ref))
+        if length <= 0:
+            return ""
+        max_bytes = int(
+            self.cf.CFStringGetMaximumSizeForEncoding(length, _K_CF_STRING_ENCODING_UTF8)
+        )
+        if max_bytes < 0:
+            return ""
+        buf_size = min(max_bytes + 1, _MAX_CFSTRING_BUFFER_BYTES)
+        buf = ctypes.create_string_buffer(buf_size)
+        ok = self.cf.CFStringGetCString(cf_ref, buf, buf_size, _K_CF_STRING_ENCODING_UTF8)
         if not ok:
             return ""
         return buf.value.decode("utf-8", errors="replace")
@@ -127,6 +147,7 @@ class _CoreMidiBindings:
 
 
 _BINDINGS: _CoreMidiBindings | None = None
+_BINDINGS_LOCK = threading.Lock()
 
 
 def _get_bindings() -> _CoreMidiBindings | None:
@@ -134,10 +155,12 @@ def _get_bindings() -> _CoreMidiBindings | None:
     if sys.platform != "darwin":
         return None
     if _BINDINGS is None:
-        try:
-            _BINDINGS = _CoreMidiBindings()
-        except OSError:
-            return None
+        with _BINDINGS_LOCK:
+            if _BINDINGS is None:
+                try:
+                    _BINDINGS = _CoreMidiBindings()
+                except OSError:
+                    return None
     return _BINDINGS
 
 

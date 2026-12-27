@@ -23,6 +23,10 @@ from kurzweil_control.protocol.pc4_opcodes import (
     PC4_MODE_ROM_USER,
     PC4_OMNI_DEVICE_ID,
     PC4_SYSEX_PREFIX,
+    VERIFIED_DUMP_SEND_FLAGS,
+    VERIFIED_FXBOX_COMMANDS,
+    VERIFIED_SECTION_COMMANDS,
+    VERIFIED_SECTIONS_BY_CMD,
     PC4ControlCommand,
     PC4FXChainSection,
     PC4MasterSection,
@@ -54,7 +58,12 @@ from kurzweil_control.protocol.pc4_opcodes import (
     parse_nrpn_path,
     parse_section_response,
 )
-from kurzweil_control.protocol.safety import OutOfBoundsError, SafetyGuard
+from kurzweil_control.protocol.safety import (
+    FactoryOverwriteError,
+    OutOfBoundsError,
+    SafetyGuard,
+    SafetyViolationError,
+)
 
 _OBJECT_TYPE_TO_SECTION_CMD: dict[ObjectType, tuple[PC4SectionCommand, int]] = {
     "program": (PC4SectionCommand.PROGRAM, int(PC4ProgramSection.COMMON)),
@@ -74,6 +83,14 @@ _OBJECT_TYPE_TO_PC4_ID: dict[ObjectType, PC4ObjectTypeId] = {
     "fx_chain": PC4ObjectTypeId.FX_CHAIN,
     "keymap": PC4ObjectTypeId.KEYMAP,
     "song": PC4ObjectTypeId.SONG,
+}
+
+_SECTION_CMD_TO_OBJECT_TYPE: dict[int, str] = {
+    int(PC4SectionCommand.PROGRAM): "program",
+    int(PC4SectionCommand.MULTI): "multi",
+    int(PC4SectionCommand.FX_CHAIN): "fx_chain",
+    int(PC4SectionCommand.VAST_ALG): "vast_alg",
+    int(PC4SectionCommand.FX_PRESET): "fx_preset",
 }
 
 
@@ -285,8 +302,16 @@ class PC4Adapter(KurzweilAdapter):
         if isinstance(sub_idx, bool) or not isinstance(sub_idx, int):
             raise OutOfBoundsError(f"sub_idx must be an int in 0..127, got {sub_idx!r}")
         cmd_int = self._safety.validate_u7(int(cmd), name="cmd")
+        if cmd_int not in VERIFIED_SECTION_COMMANDS:
+            raise OutOfBoundsError(
+                f"Unverified PC4 section command 0x{cmd_int:02X}; must be a verified PC4SectionCommand"
+            )
         self._safety.validate_object_id(obj_id)
-        self._safety.validate_u7(int(section), name="section")
+        sec_int = self._safety.validate_u7(int(section), name="section")
+        if sec_int not in VERIFIED_SECTIONS_BY_CMD[cmd_int]:
+            raise OutOfBoundsError(
+                f"Unverified section 0x{sec_int:02X} for PC4 cmd 0x{cmd_int:02X}"
+            )
         self._safety.validate_u7(int(sub_idx), name="sub_idx")
         if isinstance(mode_or_ch, bool) or not isinstance(mode_or_ch, int):
             raise OutOfBoundsError(f"mode_or_ch must be 0..15 or 0x20, got {mode_or_ch!r}")
@@ -574,11 +599,11 @@ class PC4Adapter(KurzweilAdapter):
         cmd, section = _OBJECT_TYPE_TO_SECTION_CMD[object_type]
         resp = self.read_object_section(cmd, object_id, section, timeout_s=timeout_s)
         if resp.is_not_found:
-            self._safety.mark_slot_free(object_id)
+            self._safety.mark_slot_free(object_id, object_type=object_type)
             return True
         if resp.is_ok:
             if object_id >= self._safety.factory_id_limit:
-                self._safety.mark_slot_occupied(object_id)
+                self._safety.mark_slot_occupied(object_id, object_type=object_type)
             return False
         raise SysExError(
             f"Unexpected status 0x{resp.status:02X} probing {object_type} ID {object_id}"
@@ -592,10 +617,13 @@ class PC4Adapter(KurzweilAdapter):
         id_start: int | None = None,
         id_end: int | None = None,
         timeout_s: float = 0.5,
+        max_scan: int = 512,
     ) -> list[ObjectSummary]:
-        """Scan a range of PC4 object IDs and return summaries of all existing objects."""
+        """Scan a bounded range of PC4 object IDs and return summaries of all existing objects."""
         if object_type not in _OBJECT_TYPE_TO_SECTION_CMD:
             raise ValueError(f"Unsupported object_type for listing: {object_type!r}")
+        if isinstance(max_scan, bool) or not isinstance(max_scan, int) or max_scan < 1:
+            raise ValueError(f"max_scan must be a positive integer, got {max_scan!r}")
         cmd, section = _OBJECT_TYPE_TO_SECTION_CMD[object_type]
 
         if id_start is None:
@@ -607,7 +635,7 @@ class PC4Adapter(KurzweilAdapter):
 
         if id_end is None:
             end = (
-                self._safety.scratch_id_max
+                min(start + max_scan - 1, self._safety.scratch_id_max)
                 if user_only
                 else min(start + 127, self._safety.factory_id_limit - 1)
             )
@@ -616,12 +644,20 @@ class PC4Adapter(KurzweilAdapter):
 
         if end < start:
             raise ValueError(f"id_end ({end}) must be >= id_start ({start})")
+        scan_count = end - start + 1
+        if scan_count > max_scan:
+            raise ValueError(
+                f"Scan range {start}..{end} ({scan_count} IDs) exceeds max_scan={max_scan}. "
+                "Narrow id_start/id_end or pass a larger max_scan explicitly."
+            )
 
         results: list[ObjectSummary] = []
         occupied_user: set[int] = set()
         for oid in range(start, end + 1):
             resp = self.read_object_section(cmd, oid, section, timeout_s=timeout_s)
             if resp.is_not_found:
+                if oid >= self._safety.factory_id_limit:
+                    self._safety.mark_slot_free(oid, object_type=object_type)
                 continue
             if resp.is_ok:
                 is_factory = oid < self._safety.factory_id_limit
@@ -637,7 +673,7 @@ class PC4Adapter(KurzweilAdapter):
                     )
                 )
         if occupied_user:
-            self._safety.record_occupied(occupied_user)
+            self._safety.record_occupied(occupied_user, object_type=object_type)
         return results
 
     def snapshot_occupied_user_slots(
@@ -647,6 +683,7 @@ class PC4Adapter(KurzweilAdapter):
         id_start: int | None = None,
         id_end: int | None = None,
         timeout_s: float = 0.5,
+        max_scan: int = 1024,
     ) -> set[int]:
         """Scan User IDs, feed discovered occupied IDs into SafetyGuard, and return them."""
         start = self._safety.factory_id_limit if id_start is None else id_start
@@ -657,9 +694,10 @@ class PC4Adapter(KurzweilAdapter):
             id_start=start,
             id_end=end,
             timeout_s=timeout_s,
+            max_scan=max_scan,
         )
         occupied = {entry.object_id for entry in entries if not entry.is_factory}
-        self._safety.record_occupied(occupied)
+        self._safety.record_occupied(occupied, object_type=object_type)
         return occupied
 
     # ------------------------------------------------------------------
@@ -764,6 +802,15 @@ class PC4Adapter(KurzweilAdapter):
         *extra: int,
     ) -> None:
         """Send a verified live Edit Buffer FX Box control command (enter/leave/bypass/etc.)."""
+        if (
+            isinstance(cmd, bool)
+            or not isinstance(cmd, int)
+            or int(cmd) not in {int(c) for c in VERIFIED_FXBOX_COMMANDS}
+        ):
+            raise OutOfBoundsError(
+                f"Unverified FX box control opcode {cmd!r}; must be one of "
+                f"{sorted(c.name for c in VERIFIED_FXBOX_COMMANDS)}"
+            )
         ch = self._safety.validate_channel(channel)
         self._transport.send_sysex(
             build_fxbox_command(cmd, ch, box_idx, *extra, device_id=self._device_id)
@@ -772,6 +819,80 @@ class PC4Adapter(KurzweilAdapter):
     # ------------------------------------------------------------------
     # Safety-Guarded Flash Write / Save / Delete Operations
     # ------------------------------------------------------------------
+
+    def _ensure_flash_write_allowed(
+        self,
+        object_type: str,
+        slot_id: int,
+        *,
+        allow_overwrite_id: int | None = None,
+    ) -> int:
+        """Fail-closed flash write gate: reject Factory IDs, auto-probe unverified probeable slots."""
+        self._safety.validate_object_id(slot_id)
+        if slot_id < self._safety.factory_id_limit:
+            raise FactoryOverwriteError(
+                f"Refusing to write to Factory ID {slot_id} (< {self._safety.factory_id_limit}). "
+                f"User IDs start at {self._safety.factory_id_limit}."
+            )
+        if allow_overwrite_id != slot_id:
+            if self._safety.is_occupied(slot_id, object_type=object_type):
+                return self._safety.check_write_allowed(
+                    slot_id,
+                    object_type=object_type,
+                    allow_overwrite_id=allow_overwrite_id,
+                    require_verified_empty=True,
+                )
+            if (
+                object_type in _OBJECT_TYPE_TO_SECTION_CMD
+                and not self._safety.is_verified_empty(slot_id, object_type=object_type)
+            ):
+                self.is_slot_empty(object_type, slot_id)  # type: ignore[arg-type]
+        return self._safety.check_write_allowed(
+            slot_id,
+            object_type=object_type,
+            allow_overwrite_id=allow_overwrite_id,
+            require_verified_empty=True,
+        )
+
+    def _ensure_flash_delete_allowed(
+        self,
+        object_type: ObjectType,
+        slot_id: int,
+        *,
+        allow_delete_id: int | None = None,
+    ) -> int:
+        """Fail-closed flash delete gate: reject Factory IDs, auto-probe unverified probeable slots."""
+        self._safety.validate_object_id(slot_id)
+        if slot_id < self._safety.factory_id_limit:
+            raise FactoryOverwriteError(
+                f"Refusing to delete Factory ID {slot_id} (< {self._safety.factory_id_limit})."
+            )
+        if self._safety.is_active_scratch(slot_id, object_type=object_type):
+            return self._safety.check_delete_allowed(
+                slot_id,
+                object_type=object_type,
+                allow_delete_id=allow_delete_id,
+                require_verified_empty=True,
+            )
+        if allow_delete_id != slot_id:
+            if self._safety.is_occupied(slot_id, object_type=object_type):
+                return self._safety.check_delete_allowed(
+                    slot_id,
+                    object_type=object_type,
+                    allow_delete_id=allow_delete_id,
+                    require_verified_empty=True,
+                )
+            if (
+                object_type in _OBJECT_TYPE_TO_SECTION_CMD
+                and not self._safety.is_verified_empty(slot_id, object_type=object_type)
+            ):
+                self.is_slot_empty(object_type, slot_id)
+        return self._safety.check_delete_allowed(
+            slot_id,
+            object_type=object_type,
+            allow_delete_id=allow_delete_id,
+            require_verified_empty=True,
+        )
 
     def write_object_section(
         self,
@@ -788,15 +909,32 @@ class PC4Adapter(KurzweilAdapter):
     ) -> None:
         """Write a section payload via Dump_Send.
 
-        Flash writes (mode_or_ch == 0x20, section == 0x11, or flag == 0x11 WRITE_COMMIT) are
-        strictly gated by SafetyGuard.check_write_allowed(). Volatile Edit Buffer section writes
-        (mode_or_ch in 0..15 with section != 0x11 and flag != 0x11) validate both channel and
-        object_id bounds.
+        Enforces verified PC4SectionCommand/section/flag allowlists and rejects MASTER (0x04)
+        global writes. Flash writes (mode_or_ch == 0x20, section == 0x11, or flag == 0x11
+        WRITE_COMMIT) are strictly fail-closed via SafetyGuard. Volatile Edit Buffer section writes
+        (mode_or_ch in 0..15 with section != 0x11 and flag != 0x11) validate channel & object_id.
         """
         cmd_int = self._safety.validate_u7(cmd, name="cmd")
+        if cmd_int not in VERIFIED_SECTION_COMMANDS:
+            raise OutOfBoundsError(
+                f"Unverified PC4 section command 0x{cmd_int:02X}; must be a verified PC4SectionCommand"
+            )
+        if cmd_int == int(PC4SectionCommand.MASTER):
+            raise SafetyViolationError(
+                "Refusing to write to read-only Master/Global settings (cmd 0x04)"
+            )
         sec_int = self._safety.validate_u7(section, name="section")
+        if sec_int not in VERIFIED_SECTIONS_BY_CMD[cmd_int]:
+            raise OutOfBoundsError(
+                f"Unverified section 0x{sec_int:02X} for PC4 cmd 0x{cmd_int:02X}"
+            )
         sub_int = self._safety.validate_u7(sub_idx, name="sub_idx")
         flag_int = self._safety.validate_u7(flag, name="flag")
+        if flag_int not in VERIFIED_DUMP_SEND_FLAGS:
+            raise OutOfBoundsError(
+                f"Unverified Dump_Send flag 0x{flag_int:02X}; must be one of "
+                f"{sorted(hex(x) for x in VERIFIED_DUMP_SEND_FLAGS)}"
+            )
         self._safety.validate_object_id(obj_id)
 
         if isinstance(mode_or_ch, bool) or not isinstance(mode_or_ch, int):
@@ -810,8 +948,11 @@ class PC4Adapter(KurzweilAdapter):
             or sec_int == write_commit_byte
             or flag_int == write_commit_byte
         )
+        otype = _SECTION_CMD_TO_OBJECT_TYPE[cmd_int]
         if is_flash_write:
-            self._safety.check_write_allowed(obj_id, allow_overwrite_id=allow_overwrite_id)
+            self._ensure_flash_write_allowed(
+                otype, obj_id, allow_overwrite_id=allow_overwrite_id
+            )
 
         frame = build_dump_send(
             cmd_int,
@@ -826,7 +967,7 @@ class PC4Adapter(KurzweilAdapter):
         )
         self._transport.send_sysex(frame)
         if is_flash_write:
-            self._safety.mark_slot_occupied(obj_id)
+            self._safety.mark_slot_occupied(obj_id, object_type=otype)
 
     def commit_edit_buffer_program(
         self,
@@ -840,10 +981,12 @@ class PC4Adapter(KurzweilAdapter):
 
         Matches PC4 SoundEditor `_Write_Module.Write_Prog_Obj`: sends Dump_Send with
         cmd=0x02, mode_or_ch=channel, section=0x00, sub_idx=0x00, flag=0x11, and 20-byte
-        null-padded ASCII name. Strictly gated by SafetyGuard.check_write_allowed().
+        null-padded ASCII name. Strictly fail-closed via SafetyGuard.
         """
         ch = self._safety.validate_channel(channel)
-        self._safety.check_write_allowed(slot_id, allow_overwrite_id=allow_overwrite_id)
+        self._ensure_flash_write_allowed(
+            "program", slot_id, allow_overwrite_id=allow_overwrite_id
+        )
         self.write_object_section(
             PC4SectionCommand.PROGRAM,
             slot_id,
@@ -868,7 +1011,9 @@ class PC4Adapter(KurzweilAdapter):
         """Write an object payload to a verified-safe User ID (>= 4096)."""
         if object_type not in _OBJECT_TYPE_TO_WRITE_SECTION:
             raise ValueError(f"Unsupported object_type for write_object: {object_type!r}")
-        self._safety.check_write_allowed(object_id, allow_overwrite_id=allow_overwrite_id)
+        self._ensure_flash_write_allowed(
+            object_type, object_id, allow_overwrite_id=allow_overwrite_id
+        )
         cmd, section = _OBJECT_TYPE_TO_WRITE_SECTION[object_type]
         self.write_object_section(
             cmd,
@@ -900,12 +1045,14 @@ class PC4Adapter(KurzweilAdapter):
         """Commit the active object to a verified-safe User slot via 0x5A 0x21 SAVE_OBJECT."""
         if object_type not in _OBJECT_TYPE_TO_PC4_ID:
             raise ValueError(f"Unsupported object_type for save_object: {object_type!r}")
-        self._safety.check_write_allowed(slot_id, allow_overwrite_id=allow_overwrite_id)
+        self._ensure_flash_write_allowed(
+            object_type, slot_id, allow_overwrite_id=allow_overwrite_id
+        )
         frame = build_save_object(
             _OBJECT_TYPE_TO_PC4_ID[object_type], slot_id, device_id=self._device_id
         )
         self._transport.send_sysex(frame)
-        self._safety.mark_slot_occupied(slot_id)
+        self._safety.mark_slot_occupied(slot_id, object_type=object_type)
 
     def save_object_as(
         self,
@@ -918,12 +1065,14 @@ class PC4Adapter(KurzweilAdapter):
         """Commit the active object with a new name to a verified-safe User slot via 0x5A 0x22."""
         if object_type not in _OBJECT_TYPE_TO_PC4_ID:
             raise ValueError(f"Unsupported object_type for save_object_as: {object_type!r}")
-        self._safety.check_write_allowed(slot_id, allow_overwrite_id=allow_overwrite_id)
+        self._ensure_flash_write_allowed(
+            object_type, slot_id, allow_overwrite_id=allow_overwrite_id
+        )
         frame = build_save_object_as(
             _OBJECT_TYPE_TO_PC4_ID[object_type], slot_id, name, device_id=self._device_id
         )
         self._transport.send_sysex(frame)
-        self._safety.mark_slot_occupied(slot_id)
+        self._safety.mark_slot_occupied(slot_id, object_type=object_type)
 
     def delete_object(
         self,
@@ -935,19 +1084,32 @@ class PC4Adapter(KurzweilAdapter):
         """Delete a verified-safe User object via 0x5A 0x07 DELETE_OBJECT."""
         if object_type not in _OBJECT_TYPE_TO_PC4_ID:
             raise ValueError(f"Unsupported object_type for delete_object: {object_type!r}")
-        self._safety.check_delete_allowed(object_id, allow_delete_id=allow_delete_id)
+        self._ensure_flash_delete_allowed(
+            object_type, object_id, allow_delete_id=allow_delete_id
+        )
         frame = build_delete_object(
             _OBJECT_TYPE_TO_PC4_ID[object_type], object_id, device_id=self._device_id
         )
         self._transport.send_sysex(frame)
-        self._safety.mark_slot_free(object_id)
+        self._safety.mark_slot_free(object_id, object_type=object_type)
 
     # ------------------------------------------------------------------
     # Yamaha DX7 6-Op FM SysEx Importer
     # ------------------------------------------------------------------
 
-    def send_dx7_sysex(self, syx_bytes: bytes | bytearray, *, verify_checksum: bool = True) -> None:
-        """Validate and transmit a Yamaha DX7 VCED (163B) or VMEM (4104B) .syx patch to the PC4."""
+    def send_dx7_sysex(
+        self,
+        syx_bytes: bytes | bytearray,
+        *,
+        verify_checksum: bool = True,
+        allow_bulk_vmem: bool = False,
+    ) -> str:
+        """Validate and transmit a Yamaha DX7 VCED (163B) or VMEM (4104B) .syx patch to the PC4.
+
+        32-voice VMEM bulk banks (4104B) can overwrite multiple User memory slots and are
+        refused with SafetyViolationError unless allow_bulk_vmem=True is explicitly passed.
+        Returns 'vced' or 'vmem'.
+        """
         validated = validate_sysex_frame(syx_bytes)
         if len(validated) not in (VCED_TOTAL_SIZE, VMEM_TOTAL_SIZE):
             raise ValueError(
@@ -959,8 +1121,14 @@ class PC4Adapter(KurzweilAdapter):
                 f"Expected Yamaha manufacturer ID 0x{DX7_MANUFACTURER_ID:02X} in DX7 SysEx, "
                 f"got 0x{validated[1]:02X}"
             )
+        if len(validated) == VMEM_TOTAL_SIZE and not allow_bulk_vmem:
+            raise SafetyViolationError(
+                "Refusing to transmit 32-voice DX7 VMEM bulk bank (4104B) without "
+                "explicit allow_bulk_vmem=True (bulk banks can overwrite User memory slots)."
+            )
         decode_dx7_syx(validated, verify_checksum=verify_checksum)
         self._transport.send_sysex(validated)
+        return "vmem" if len(validated) == VMEM_TOTAL_SIZE else "vced"
 
 
 # Convenience re-exports for callers importing PC4 types from protocol.pc4

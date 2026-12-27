@@ -357,3 +357,163 @@ def test_features_stimulus_and_compare_edge_cases_at_48khz(
     _assert_all_finite(rep.model_dump())
     assert 0.0 <= rep.similarity_score <= 100.0
 
+
+# ---------------------------------------------------------------------------
+# Security regression tests (H-01, H-03, M-02, L-02, L-04)
+# ---------------------------------------------------------------------------
+
+
+def test_cloning_session_rejects_target_wav_traversal_and_oversized_json(tmp_path: Path) -> None:
+    sr = 24000
+    target = _synth_vast_saw_lpf(sr=sr, duration_s=0.35)
+    session_dir = tmp_path / "sess_sec"
+    CloningSession.from_array(session_dir, target, sr)
+
+    # 1. Tamper session.json so target_wav_path points outside session_dir
+    outside_wav = tmp_path / "outside.wav"
+    sf.write(str(outside_wav), target, sr, subtype="FLOAT")
+    cfg_path = session_dir / "session.json"
+    cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg_data["target_wav_path"] = str(outside_wav)
+    cfg_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="outside session directory"):
+        CloningSession(session_dir)
+
+    # Restore valid path, then tamper via escaping symlink inside session_dir
+    escaped_link = session_dir / "escape.wav"
+    escaped_link.symlink_to(outside_wav)
+    cfg_data["target_wav_path"] = str(escaped_link)
+    cfg_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="outside session directory"):
+        CloningSession(session_dir)
+
+    # 2. Oversized history.json (> 16 MiB) rejected before reading into memory
+    cfg_data["target_wav_path"] = str((session_dir / "target_isolated.wav").resolve())
+    cfg_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+    big_history = session_dir / "history.json"
+    with big_history.open("wb") as fh:
+        fh.truncate(16 * 1024 * 1024 + 1024)
+
+    with pytest.raises(ValueError, match="too large"):
+        CloningSession(session_dir)
+
+
+def test_cloning_session_atomic_write_ignores_planted_tmp_symlink(tmp_path: Path) -> None:
+    victim = tmp_path / "victim.txt"
+    victim.write_text("untouched", encoding="utf-8")
+
+    target_file = tmp_path / "session.json"
+    planted_tmp = tmp_path / ".session.json.tmp"
+    planted_tmp.symlink_to(victim)
+
+    CloningSession._atomic_write_text(target_file, '{"ok": true}')
+    assert target_file.read_text(encoding="utf-8") == '{"ok": true}'
+    assert victim.read_text(encoding="utf-8") == "untouched"
+
+    # Also refuses if target itself is a symlink
+    symlink_target = tmp_path / "sym_session.json"
+    symlink_target.symlink_to(victim)
+    with pytest.raises(ValueError, match="symlink"):
+        CloningSession._atomic_write_text(symlink_target, '{"bad": true}')
+    assert victim.read_text(encoding="utf-8") == "untouched"
+
+
+def test_isolate_load_audio_and_separate_stems_subprocess_hardening(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import subprocess
+    import sys
+
+    import kurzweil_control.cloning.isolate as isolate_mod
+
+    # 1. Reject directory and FIFO (non-regular files)
+    subdir = tmp_path / "not_a_file"
+    subdir.mkdir()
+    with pytest.raises(ValueError, match="regular file"):
+        isolate_mod.load_audio(subdir)
+
+    fifo = tmp_path / "pipe.wav"
+    os.mkfifo(fifo)
+    with pytest.raises(ValueError, match="regular file"):
+        isolate_mod.load_audio(fifo)
+    with pytest.raises(ValueError, match="regular file"):
+        isolate_mod.separate_stems(fifo, tmp_path / "out", backend="none")
+
+    # 2. Reject non-finite trim args and invalid target_sr
+    wav = tmp_path / "ok.wav"
+    sf.write(str(wav), _synth_vast_saw_lpf(sr=24000, duration_s=0.3), 24000, subtype="FLOAT")
+    with pytest.raises(ValueError, match="start_s"):
+        isolate_mod.load_audio(wav, start_s=float("nan"))
+    with pytest.raises(ValueError, match="target_sr"):
+        isolate_mod.load_audio(wav, target_sr=10_000_000)
+
+    # 3. Verify ffmpeg invocation uses -nostdin, -protocol_whitelist file, file:<resolved>, DEVNULL, capture, timeout
+    mp3_like = tmp_path / "concat:evil.mp3"
+    mp3_like.write_bytes(b"not_a_wav_so_soundfile_fails")
+    recorded_ffmpeg: list[tuple[list[str], dict[str, Any]]] = []
+
+    def _fake_run_ffmpeg(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_ffmpeg.append((list(cmd), dict(kwargs)))
+        out_wav = Path(cmd[-1])
+        sf.write(str(out_wav), _synth_vast_saw_lpf(sr=24000, duration_s=0.2), 24000, subtype="FLOAT")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(isolate_mod.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
+    monkeypatch.setattr(isolate_mod.subprocess, "run", _fake_run_ffmpeg)
+
+    audio, sr = isolate_mod.load_audio(mp3_like)
+    assert sr == 24000 and audio.shape[1] == 2
+    ff_cmd, ff_kw = recorded_ffmpeg[0]
+    assert "-nostdin" in ff_cmd
+    idx_wl = ff_cmd.index("-protocol_whitelist")
+    assert ff_cmd[idx_wl + 1] == "file"
+    idx_i = ff_cmd.index("-i")
+    assert ff_cmd[idx_i + 1] == f"file:{mp3_like.resolve()}"
+    assert ff_kw["stdin"] is subprocess.DEVNULL
+    assert ff_kw["capture_output"] is True
+    assert ff_kw["text"] is True
+    assert ff_kw["timeout"] == 120
+
+    # 4. Validate roformer_model rejects path separators and '..'
+    for bad_model in ("../evil.ckpt", "sub/model.ckpt", "sub\\model.ckpt", "..", ""):
+        with pytest.raises(ValueError, match="roformer_model"):
+            isolate_mod.separate_stems(wav, tmp_path / "stems", backend="none", roformer_model=bad_model)
+
+    # 5. Verify demucs invocation uses [sys.executable, "-m", "demucs", ..., "--", str(src)] with DEVNULL/capture/timeout
+    dash_file = tmp_path / "--repo.wav"
+    sf.write(str(dash_file), _synth_vast_saw_lpf(sr=24000, duration_s=0.2), 24000, subtype="FLOAT")
+    recorded_demucs: list[tuple[list[str], dict[str, Any]]] = []
+
+    def _fake_run_demucs(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_demucs.append((list(cmd), dict(kwargs)))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(isolate_mod.subprocess, "run", _fake_run_demucs)
+    import types
+
+    monkeypatch.setitem(sys.modules, "demucs", types.ModuleType("demucs"))
+    out_dir = tmp_path / "demucs_out"
+    backend_used, _sel, _stems = isolate_mod.separate_stems(dash_file, out_dir, backend="htdemucs_6s")
+    assert backend_used == "htdemucs_6s"
+    dm_cmd, dm_kw = recorded_demucs[0]
+    assert dm_cmd == [
+        sys.executable,
+        "-m",
+        "demucs",
+        "-n",
+        "htdemucs_6s",
+        "-o",
+        str(out_dir.resolve()),
+        "--",
+        str(dash_file.resolve()),
+    ]
+    assert dm_kw["stdin"] is subprocess.DEVNULL
+    assert dm_kw["capture_output"] is True
+    assert dm_kw["text"] is True
+    assert dm_kw["timeout"] == 600
+
+

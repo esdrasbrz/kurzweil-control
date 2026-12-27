@@ -276,13 +276,15 @@ class RtMidiTransport(MidiTransport):
         client_name: str = "kurzweil-control",
         queue_size_limit: int = 4096,
     ) -> None:
+        if isinstance(queue_size_limit, bool) or not isinstance(queue_size_limit, int) or queue_size_limit < 1:
+            raise ValueError(f"queue_size_limit must be a positive int, got {queue_size_limit!r}")
         self._in_port_spec = port_name if in_port_name is None else in_port_name
         self._out_port_spec = port_name if out_port_name is None else out_port_name
         self._client_name = client_name
         self._queue_size_limit = queue_size_limit
         self._midi_in: Any = None
         self._midi_out: Any = None
-        self._rx_queue: queue.Queue[bytes] = queue.Queue()
+        self._rx_queue: queue.Queue[bytes] = queue.Queue(maxsize=self._queue_size_limit)
         self._resolved_in_name: str | None = None
         self._resolved_out_name: str | None = None
 
@@ -320,8 +322,16 @@ class RtMidiTransport(MidiTransport):
 
     def _on_midi_message(self, event: tuple[list[int], float], _data: Any = None) -> None:
         msg, _delta = event
-        if msg:
-            self._rx_queue.put(bytes(msg))
+        if not msg:
+            return
+        raw = bytes(msg)
+        for _ in range(4):
+            try:
+                self._rx_queue.put_nowait(raw)
+                return
+            except queue.Full:
+                with contextlib.suppress(queue.Empty):
+                    self._rx_queue.get_nowait()
 
     def open(self) -> None:
         if self.is_open:

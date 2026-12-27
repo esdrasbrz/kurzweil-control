@@ -14,8 +14,10 @@ from kurzweil_control.midi import (
     MidiEvent,
     MidiPlayer,
     MockMidiTransport,
+    RtMidiTransport,
     SysExFramingError,
     SysExResponderTimeoutError,
+    coremidi_info,
     list_coremidi_endpoints,
     note_name,
     parse_note,
@@ -240,3 +242,93 @@ def test_play_sequence_velocity_register_and_cc_sweeps() -> None:
 def test_coremidi_info_helper_runs_safely() -> None:
     endpoints = list_coremidi_endpoints()
     assert isinstance(endpoints, list)
+
+
+def test_player_rejects_sysex_in_raw_events() -> None:
+    """M-06: MidiPlayer.play_sequence(kind='raw') rejects 0xF0/0xF7 SysEx frames."""
+    transport = MockMidiTransport()
+    player = MidiPlayer(transport, sleep_fn=lambda _dt: None)
+
+    for bad_raw in (
+        b"\xf0\x07\x46\x01\x00\x30\xf7",
+        b"\xf0\x07\x46\x01",
+        b"\x01\x02\xf7",
+        b"\x90\x3c\xf0",
+        b"",
+    ):
+        with pytest.raises(ValueError):
+            player.play_sequence([MidiEvent(time_s=0.0, kind="raw", raw=bad_raw)])
+    assert transport.sent_messages == []
+
+    # Ordinary non-SysEx raw channel message still works
+    player.play_sequence(
+        [MidiEvent(time_s=0.0, kind="raw", raw=b"\xb0\x07\x64")],
+        panic_on_exit=False,
+    )
+    assert transport.sent_messages == [b"\xb0\x07\x64"]
+
+
+def test_rtmidi_rx_queue_bounded_drop_oldest() -> None:
+    """L-02: RtMidiTransport._rx_queue is bounded by queue_size_limit and drops oldest safely."""
+    with pytest.raises(ValueError):
+        RtMidiTransport(queue_size_limit=0)
+
+    rt = RtMidiTransport(queue_size_limit=3)
+    assert rt._rx_queue.maxsize == 3
+
+    for i in range(5):
+        rt._on_midi_message(([0x90, 60 + i, 100], 0.0))
+
+    drained = []
+    while not rt._rx_queue.empty():
+        drained.append(rt._rx_queue.get_nowait())
+    assert drained == [
+        bytes([0x90, 62, 100]),
+        bytes([0x90, 63, 100]),
+        bytes([0x90, 64, 100]),
+    ]
+
+
+def test_coremidi_dynamic_cfstring_buffer_and_lock() -> None:
+    """L-06: Dynamic CFString sizing (>512B, capped at 64 KiB) and locked singleton."""
+    assert hasattr(coremidi_info, "_BINDINGS_LOCK")
+    assert coremidi_info._MAX_CFSTRING_BUFFER_BYTES == 65536
+
+    long_text = "K" * 1200
+
+    class _FakeCF:
+        def __init__(self) -> None:
+            self.last_buf_size = 0
+
+        def CFStringGetLength(self, _ref: int) -> int:
+            return len(long_text)
+
+        def CFStringGetMaximumSizeForEncoding(self, length: int, _enc: int) -> int:
+            return length * 3
+
+        def CFStringGetCString(self, _ref: int, buf: object, buf_size: int, _enc: int) -> bool:
+            self.last_buf_size = buf_size
+            raw = long_text.encode("utf-8")
+            assert len(raw) < buf_size
+            # Write into ctypes c_char array buffer
+            buf.value = raw  # type: ignore[attr-defined]
+            return True
+
+    bindings = object.__new__(coremidi_info._CoreMidiBindings)
+    bindings.cf = _FakeCF()
+    result = bindings._cf_to_py_str(12345)
+    assert result == long_text
+    assert bindings.cf.last_buf_size == len(long_text) * 3 + 1
+
+    # Verify cap at 64 KiB for huge reported lengths
+    class _HugeCF(_FakeCF):
+        def CFStringGetMaximumSizeForEncoding(self, _length: int, _enc: int) -> int:
+            return 10_000_000
+
+        def CFStringGetCString(self, _ref: int, _buf: object, buf_size: int, _enc: int) -> bool:
+            self.last_buf_size = buf_size
+            return False
+
+    bindings.cf = _HugeCF()
+    assert bindings._cf_to_py_str(12345) == ""
+    assert bindings.cf.last_buf_size == 65536

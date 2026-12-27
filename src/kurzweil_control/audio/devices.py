@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ctypes
-import ctypes.util
+import math
 import platform
 import struct
 import time
@@ -15,6 +15,12 @@ import sounddevice as sd
 from pydantic import BaseModel, Field
 
 _EPS = 1e-12
+_COREAUDIO_FRAMEWORK = "/System/Library/Frameworks/CoreAudio.framework/CoreAudio"
+_COREFOUNDATION_FRAMEWORK = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+MAX_COREAUDIO_INPUT_CHANNELS = 256
+MAX_PROBE_DURATION_S = 60.0
+MIN_SAMPLE_RATE_HZ = 8000
+MAX_SAMPLE_RATE_HZ = 192000
 
 
 class AudioDeviceNotFoundError(LookupError):
@@ -79,12 +85,8 @@ def _query_coreaudio_metadata() -> dict[str, dict[str, Any]]:
         return {}
 
     try:
-        ca_path = ctypes.util.find_library("CoreAudio")
-        cf_path = ctypes.util.find_library("CoreFoundation")
-        if not ca_path or not cf_path:
-            return {}
-        ca = ctypes.CDLL(ca_path)
-        cf = ctypes.CDLL(cf_path)
+        ca = ctypes.CDLL(_COREAUDIO_FRAMEWORK)
+        cf = ctypes.CDLL(_COREFOUNDATION_FRAMEWORK)
     except OSError:
         return {}
 
@@ -111,6 +113,25 @@ def _query_coreaudio_metadata() -> dict[str, dict[str, Any]]:
     prop_avail_sr = _fourcc("nsr#")
     prop_elem_name = _fourcc("lchn")
 
+    ca.AudioObjectGetPropertyDataSize.argtypes = [
+        ctypes.c_uint32,
+        ctypes.POINTER(AudioObjectPropertyAddress),
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    ca.AudioObjectGetPropertyDataSize.restype = ctypes.c_int32
+
+    ca.AudioObjectGetPropertyData.argtypes = [
+        ctypes.c_uint32,
+        ctypes.POINTER(AudioObjectPropertyAddress),
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_void_p,
+    ]
+    ca.AudioObjectGetPropertyData.restype = ctypes.c_int32
+
     cf.CFStringGetCString.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,
@@ -119,14 +140,17 @@ def _query_coreaudio_metadata() -> dict[str, dict[str, Any]]:
     ]
     cf.CFStringGetCString.restype = ctypes.c_bool
     cf.CFRelease.argtypes = [ctypes.c_void_p]
+    cf.CFRelease.restype = None
 
     def cfstr_to_py(ptr: int | None) -> str | None:
         if not ptr:
             return None
-        buf = ctypes.create_string_buffer(1024)
-        ok = cf.CFStringGetCString(ptr, buf, 1024, 0x08000100)  # kCFStringEncodingUTF8
-        cf.CFRelease(ptr)
-        return buf.value.decode("utf-8", errors="replace") if ok else None
+        try:
+            buf = ctypes.create_string_buffer(1024)
+            ok = cf.CFStringGetCString(ptr, buf, 1024, 0x08000100)  # kCFStringEncodingUTF8
+            return buf.value.decode("utf-8", errors="replace") if ok else None
+        finally:
+            cf.CFRelease(ptr)
 
     def get_prop_size(
         obj_id: int, selector: int, scope: int = scope_global, elem: int = 0
@@ -153,41 +177,47 @@ def _query_coreaudio_metadata() -> dict[str, dict[str, Any]]:
 
     def get_input_channels(dev_id: int) -> int:
         sz = get_prop_size(dev_id, prop_stream_cfg, scope_input)
-        if sz <= 0:
+        if sz < 4:
             return 0
         buf = ctypes.create_string_buffer(sz)
         addr = AudioObjectPropertyAddress(prop_stream_cfg, scope_input, 0)
-        size = ctypes.c_uint32(sz)
+        size = ctypes.c_uint32(len(buf.raw))
         err = ca.AudioObjectGetPropertyData(
             dev_id, ctypes.byref(addr), 0, None, ctypes.byref(size), buf
         )
-        if err != 0:
+        if err != 0 or size.value < 4:
             return 0
+        actual_len = min(int(size.value), len(buf.raw))
         num_bufs = struct.unpack_from("<I", buf.raw, 0)[0]
         total = 0
         offset = 8  # 64-bit AudioBufferList alignment
         for _ in range(num_bufs):
-            if offset + 4 > len(buf.raw):
+            if offset + 4 > actual_len:
                 break
             total += int(struct.unpack_from("<I", buf.raw, offset)[0])
+            if total >= MAX_COREAUDIO_INPUT_CHANNELS:
+                return MAX_COREAUDIO_INPUT_CHANNELS
             offset += 16
-        return total
+        return min(total, MAX_COREAUDIO_INPUT_CHANNELS)
 
     def get_supported_rates(dev_id: int) -> list[int]:
         sz = get_prop_size(dev_id, prop_avail_sr, scope_global)
-        if sz <= 0:
+        entry_sz = ctypes.sizeof(AudioValueRange)
+        count = sz // entry_sz
+        if count <= 0:
             return []
-        count = sz // ctypes.sizeof(AudioValueRange)
         arr = (AudioValueRange * count)()
         addr = AudioObjectPropertyAddress(prop_avail_sr, scope_global, 0)
-        size = ctypes.c_uint32(sz)
+        size = ctypes.c_uint32(ctypes.sizeof(arr))
         err = ca.AudioObjectGetPropertyData(
             dev_id, ctypes.byref(addr), 0, None, ctypes.byref(size), arr
         )
         if err != 0:
             return []
+        actual_count = min(count, int(size.value) // entry_sz)
         rates: set[int] = set()
-        for r in arr:
+        for idx in range(actual_count):
+            r = arr[idx]
             if r.mMinimum == r.mMaximum:
                 rates.add(int(round(r.mMinimum)))
             else:
@@ -197,13 +227,14 @@ def _query_coreaudio_metadata() -> dict[str, dict[str, Any]]:
         return sorted(rates)
 
     sz = get_prop_size(sys_obj, prop_devices)
-    if sz <= 0:
+    dev_entry_sz = ctypes.sizeof(ctypes.c_uint32)
+    n = sz // dev_entry_sz
+    if n <= 0:
         return {}
 
-    n = sz // 4
     dev_ids = (ctypes.c_uint32 * n)()
     addr = AudioObjectPropertyAddress(prop_devices, scope_global, 0)
-    size = ctypes.c_uint32(sz)
+    size = ctypes.c_uint32(ctypes.sizeof(dev_ids))
     if (
         ca.AudioObjectGetPropertyData(
             sys_obj, ctypes.byref(addr), 0, None, ctypes.byref(size), dev_ids
@@ -212,17 +243,19 @@ def _query_coreaudio_metadata() -> dict[str, dict[str, Any]]:
     ):
         return {}
 
+    actual_n = min(n, int(size.value) // dev_entry_sz)
     result: dict[str, dict[str, Any]] = {}
-    for did in dev_ids:
-        name = get_cfstr(int(did), prop_name)
+    for idx in range(actual_n):
+        did = int(dev_ids[idx])
+        name = get_cfstr(did, prop_name)
         if not name:
             continue
-        uid = get_cfstr(int(did), prop_uid)
-        in_ch = get_input_channels(int(did))
-        rates = get_supported_rates(int(did))
+        uid = get_cfstr(did, prop_uid)
+        in_ch = min(get_input_channels(did), MAX_COREAUDIO_INPUT_CHANNELS)
+        rates = get_supported_rates(did)
         labels: dict[int, str] = {}
         for ch in range(1, in_ch + 1):
-            label = get_cfstr(int(did), prop_elem_name, scope_input, ch)
+            label = get_cfstr(did, prop_elem_name, scope_input, ch)
             if label and label.strip():
                 labels[ch] = label.strip()
             else:
@@ -419,8 +452,22 @@ def probe_inputs(
     """Measure noise floor across all device inputs, trigger a gentle MIDI note, and identify active L/R channels."""
     from kurzweil_control.audio.capture import check_tcc_all_zero
 
+    if not math.isfinite(duration_s) or duration_s <= 0 or duration_s > MAX_PROBE_DURATION_S:
+        raise ValueError(f"duration_s must be finite and in (0, {MAX_PROBE_DURATION_S}], got {duration_s}")
+    if not math.isfinite(pre_roll_s) or pre_roll_s < 0 or pre_roll_s > MAX_PROBE_DURATION_S:
+        raise ValueError(f"pre_roll_s must be finite and in [0, {MAX_PROBE_DURATION_S}], got {pre_roll_s}")
+    if not math.isfinite(post_roll_s) or post_roll_s < 0 or post_roll_s > MAX_PROBE_DURATION_S:
+        raise ValueError(f"post_roll_s must be finite and in [0, {MAX_PROBE_DURATION_S}], got {post_roll_s}")
+
     dev = resolve_device(device, kind="input")
-    sr = int(round(dev.default_samplerate)) if sample_rate == "auto" else int(sample_rate)
+    if sample_rate == "auto":
+        sr = int(round(dev.default_samplerate))
+    else:
+        if isinstance(sample_rate, bool) or not MIN_SAMPLE_RATE_HZ <= int(sample_rate) <= MAX_SAMPLE_RATE_HZ:
+            raise ValueError(
+                f"sample_rate must be in {MIN_SAMPLE_RATE_HZ}..{MAX_SAMPLE_RATE_HZ}, got {sample_rate!r}"
+            )
+        sr = int(sample_rate)
     max_ch = dev.max_input_channels
     chunks: list[np.ndarray] = []
 

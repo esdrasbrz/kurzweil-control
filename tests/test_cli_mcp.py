@@ -24,7 +24,7 @@ from kurzweil_control.config import AppConfig
 from kurzweil_control.midi.transport import MockMidiTransport
 from kurzweil_control.models.fm import FmPatch
 from kurzweil_control.protocol.bitstream import build_pc4_frame, pack_7bit_lsb
-from kurzweil_control.protocol.dx7_fm import encode_vced
+from kurzweil_control.protocol.dx7_fm import encode_vced, encode_vmem
 from kurzweil_control.protocol.pc4 import PC4Adapter
 from kurzweil_control.protocol.pc4_opcodes import (
     PC4_SYSEX_PREFIX,
@@ -281,9 +281,10 @@ class FakeCaptureEngine:
 
 @pytest.fixture()
 def isolated_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
-    """Isolate config file, patch MIDI adapter & CoreAudio hooks for both CLI and MCP."""
+    """Isolate config file, MCP workspace root, and patch MIDI adapter & CoreAudio hooks."""
     cfg_file = tmp_path / "config.toml"
     monkeypatch.setenv("KURZWEIL_CONFIG", str(cfg_file))
+    monkeypatch.setenv("KURZWEIL_MCP_ROOT", str(tmp_path))
 
     hw = FakePC4Hardware()
     capture_log: list[dict[str, Any]] = []
@@ -1076,4 +1077,265 @@ def test_global_audio_overrides_propagate_to_clone_commands(isolated_env: dict[s
     last_cap = isolated_env["capture_log"][-1]
     assert last_cap["device"] == "BlackHole 2ch"
     assert last_cap["input_channels"] == (1, 2)
+
+
+# ---------------------------------------------------------------------------
+# Security Regression Tests (H-01, H-04, H-06, M-05)
+# ---------------------------------------------------------------------------
+
+
+def test_mcp_path_confinement_and_overwrite_protection(
+    isolated_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = isolated_env["tmp_path"] / "mcp_workspace"
+    root.mkdir()
+    outside = isolated_env["tmp_path"] / "outside"
+    outside.mkdir()
+    monkeypatch.setenv("KURZWEIL_MCP_ROOT", str(root))
+
+    outside_syx = outside / "secret.syx"
+    outside_syx.write_bytes(encode_vced(FmPatch.init_sine(name="SECRET")))
+    outside_wav = outside / "secret.wav"
+    sf.write(str(outside_wav), _make_tone(261.6256, 48000, 0.2), 48000, subtype="FLOAT")
+
+    # 1. kurzweil_import_dx7 rejects outside path, traversal, escaping symlink, and non-.syx
+    with pytest.raises(ValueError, match="outside allowed MCP workspace root"):
+        mcp_mod.kurzweil_import_dx7(str(outside_syx))
+    with pytest.raises(ValueError, match="outside allowed MCP workspace root"):
+        mcp_mod.kurzweil_import_dx7("../outside/secret.syx")
+
+    esc_syx_link = root / "escape.syx"
+    esc_syx_link.symlink_to(outside_syx)
+    with pytest.raises(ValueError, match="outside allowed MCP workspace root"):
+        mcp_mod.kurzweil_import_dx7(str(esc_syx_link))
+
+    not_syx = root / "notes.txt"
+    not_syx.write_text("not sysex", encoding="utf-8")
+    with pytest.raises(ValueError, match="suffix"):
+        mcp_mod.kurzweil_import_dx7(str(not_syx))
+
+    # 2. kurzweil_play_and_record rejects outside output_wav, non-.wav, symlink target, and existing non-WAV
+    with pytest.raises(ValueError, match="outside allowed MCP workspace root"):
+        mcp_mod.kurzweil_play_and_record(output_wav=str(outside / "pwn.wav"))
+    with pytest.raises(ValueError, match="outside allowed MCP workspace root"):
+        mcp_mod.kurzweil_play_and_record(output_wav="../outside/pwn.wav")
+    with pytest.raises(ValueError, match="suffix"):
+        mcp_mod.kurzweil_play_and_record(output_wav=str(root / ".zshrc"))
+
+    victim = root / "victim.wav"
+    victim.write_text("NOT A WAV FILE", encoding="utf-8")
+    with pytest.raises(ValueError, match="non-WAV"):
+        mcp_mod.kurzweil_play_and_record(output_wav=str(victim))
+    assert victim.read_text(encoding="utf-8") == "NOT A WAV FILE"
+
+    # Escaping symlink and external symlink must both fail with containment error (no symlink oracle)
+    sym_wav = root / "link.wav"
+    sym_wav.symlink_to(outside_wav)
+    with pytest.raises(ValueError, match="outside allowed MCP workspace root"):
+        mcp_mod.kurzweil_play_and_record(output_wav=str(sym_wav))
+
+    ext_sym = outside / "ext_link.wav"
+    ext_sym.symlink_to(outside_wav)
+    with pytest.raises(ValueError, match="outside allowed MCP workspace root"):
+        mcp_mod.kurzweil_play_and_record(output_wav=str(ext_sym))
+
+    # Overwriting an existing VALID WAV inside root succeeds
+    valid_wav = root / "existing_valid.wav"
+    sf.write(str(valid_wav), _make_tone(261.6256, 48000, 0.2), 48000, subtype="FLOAT")
+    ok = mcp_mod.kurzweil_play_and_record(duration_s=0.1, output_wav=str(valid_wav))
+    assert Path(ok["audio_path"]) == valid_wav.resolve()
+
+    # In-root symlink pointing to an in-root valid WAV is still refused as symlink target
+    in_root_sym = root / "in_root_link.wav"
+    in_root_sym.symlink_to(valid_wav)
+    with pytest.raises(ValueError, match="symlink"):
+        mcp_mod.kurzweil_play_and_record(output_wav=str(in_root_sym))
+
+    # 3. Clone tools reject paths outside MCP root and escaping symlinks
+    with pytest.raises(ValueError, match="outside allowed MCP workspace root"):
+        mcp_mod.kurzweil_clone_start(str(outside_wav), session_dir=str(root / "s1"))
+    with pytest.raises(ValueError, match="outside allowed MCP workspace root"):
+        mcp_mod.kurzweil_clone_start(str(valid_wav), session_dir=str(outside / "s_bad"))
+    with pytest.raises(ValueError, match="outside allowed MCP workspace root"):
+        mcp_mod.kurzweil_clone_iterate(str(outside / "s_bad"))
+    with pytest.raises(ValueError, match="outside allowed MCP workspace root"):
+        mcp_mod.kurzweil_clone_compare(str(root / "s1"), str(outside_wav))
+    with pytest.raises(ValueError, match="outside allowed MCP workspace root"):
+        mcp_mod.kurzweil_clone_optimize(
+            str(outside / "s_bad"),
+            param_specs=[{"name": "cutoff", "min_val": 0, "max_val": 127, "initial": 64}],
+        )
+
+
+def test_dx7_size_cap_checksum_enforcement_and_bulk_vmem_gate(
+    isolated_env: dict[str, Any],
+) -> None:
+    tmp = isolated_env["tmp_path"]
+    hw: FakePC4Hardware = isolated_env["hw"]
+
+    # 1. Oversized .syx file (> 4104B) rejected BEFORE .read_bytes()
+    oversized = tmp / "huge.syx"
+    oversized.write_bytes(b"\x00" * 5000)
+
+    with pytest.raises(ValueError, match="too large"):
+        mcp_mod.kurzweil_import_dx7(str(oversized))
+    r_big = runner.invoke(cli_mod.app, ["fm", "import-dx7", str(oversized)])
+    assert r_big.exit_code != 0
+
+    # 2. MCP rejects verify_checksum=False
+    vced_path = tmp / "single.syx"
+    vced_path.write_bytes(encode_vced(FmPatch.init_sine(name="SINGLE")))
+    with pytest.raises(ValueError, match="verify_checksum"):
+        mcp_mod.kurzweil_import_dx7(str(vced_path), verify_checksum=False)
+
+    # 3. 4104-byte VMEM bulk bank refused by default in MCP and CLI, allowed with explicit opt-in
+    vmem_path = tmp / "bank32.syx"
+    vmem_path.write_bytes(encode_vmem([FmPatch.init_sine(name=f"V{i:02d}") for i in range(32)]))
+
+    hw.transport.clear_history()
+    with pytest.raises(SafetyViolationError, match="allow_bulk_vmem"):
+        mcp_mod.kurzweil_import_dx7(str(vmem_path))
+    assert hw.transport.sent_messages == []
+
+    res_mcp = mcp_mod.kurzweil_import_dx7(str(vmem_path), allow_bulk_vmem=True)
+    assert res_mcp["format"] == "VMEM"
+    assert res_mcp["voice_count"] == 32
+    assert len(hw.transport.sent_messages) == 1
+
+    hw.transport.clear_history()
+    r_vmem_refused = runner.invoke(cli_mod.app, ["fm", "import-dx7", str(vmem_path)])
+    assert r_vmem_refused.exit_code != 0
+    assert hw.transport.sent_messages == []
+
+    r_vmem_ok = runner.invoke(
+        cli_mod.app, ["fm", "import-dx7", str(vmem_path), "--allow-bulk-vmem", "--json"]
+    )
+    assert r_vmem_ok.exit_code == 0, r_vmem_ok.output
+    assert json.loads(r_vmem_ok.stdout)["format"] == "VMEM"
+
+
+def test_mcp_and_cli_resource_and_finite_bounds(isolated_env: dict[str, Any]) -> None:
+    tmp = isolated_env["tmp_path"]
+
+    # parse_time_seconds rejects NaN/inf/bool
+    for bad_t in ("nan", "inf", "-inf", float("nan"), float("inf"), True):
+        with pytest.raises(ValueError):
+            cli_mod.parse_time_seconds(bad_t)  # type: ignore[arg-type]
+
+    # MCP probe duration_s
+    with pytest.raises(ValueError, match="duration_s"):
+        mcp_mod.kurzweil_probe_audio_inputs(duration_s=61.0)
+    with pytest.raises(ValueError, match="duration_s"):
+        mcp_mod.kurzweil_probe_audio_inputs(duration_s=float("nan"))
+
+    # MCP list_objects span cap <= 512
+    with pytest.raises(ValueError, match="512"):
+        mcp_mod.kurzweil_list_objects("program", id_start=0, id_end=16383)
+    with pytest.raises(ValueError, match="512"):
+        mcp_mod.kurzweil_list_objects("program", id_start=1, id_end=514)
+
+    # CLI program/multi list span cap <= 512 unless --allow-large-scan
+    r_prog_big = runner.invoke(cli_mod.app, ["program", "list", "--start", "1", "--end", "1000"])
+    assert r_prog_big.exit_code != 0
+    r_multi_big = runner.invoke(cli_mod.app, ["multi", "list", "--start", "1", "--end", "1000"])
+    assert r_multi_big.exit_code != 0
+    r_prog_override = runner.invoke(
+        cli_mod.app, ["program", "list", "--start", "1", "--end", "520", "--allow-large-scan", "--json"]
+    )
+    assert r_prog_override.exit_code == 0, r_prog_override.output
+
+    # MCP play_and_record bounds
+    with pytest.raises(ValueError, match="duration_s"):
+        mcp_mod.kurzweil_play_and_record(duration_s=65.0)
+    with pytest.raises(ValueError, match="strum_ms"):
+        mcp_mod.kurzweil_play_and_record(strum_ms=5001.0)
+    with pytest.raises(ValueError, match="notes"):
+        mcp_mod.kurzweil_play_and_record(notes=["C4"] * 33)
+    with pytest.raises(ValueError, match="Sequence too long"):
+        mcp_mod.kurzweil_play_and_record(
+            sequence=[{"time_s": 0.0, "kind": "note_on", "data1": 60, "data2": 90}] * 2049
+        )
+    with pytest.raises(ValueError, match="time_s"):
+        mcp_mod.kurzweil_play_and_record(
+            sequence=[{"time_s": 121.0, "kind": "note_on", "data1": 60, "data2": 90}]
+        )
+    with pytest.raises(ValueError, match="Unsupported sequence event kind"):
+        mcp_mod.kurzweil_play_and_record(
+            sequence=[{"time_s": 0.0, "kind": "raw", "data1": 0, "data2": 0}]
+        )
+
+    # MCP clone_start & clone_optimize bounds
+    target_wav = tmp / "bounds_target.wav"
+    sf.write(str(target_wav), _make_tone(261.6256, 48000, 0.25), 48000, subtype="FLOAT")
+    with pytest.raises(ValueError, match="sample_rate"):
+        mcp_mod.kurzweil_clone_start(str(target_wav), sample_rate=0)
+    with pytest.raises(ValueError, match="sample_rate"):
+        mcp_mod.kurzweil_clone_start(str(target_wav), sample_rate=10_000_000)
+
+    sdir = tmp / "bounds_sess"
+    mcp_mod.kurzweil_clone_start(str(target_wav), session_dir=str(sdir))
+    with pytest.raises(ValueError, match="max_trials"):
+        mcp_mod.kurzweil_clone_optimize(
+            str(sdir),
+            param_specs=[{"name": "cutoff", "min_val": 0, "max_val": 127, "initial": 64}],
+            max_trials=201,
+        )
+    with pytest.raises(ValueError, match="param_specs"):
+        mcp_mod.kurzweil_clone_optimize(
+            str(sdir),
+            param_specs=[{"name": "cutoff", "min_val": 0, "max_val": 127, "initial": 64}] * 33,
+            max_trials=2,
+        )
+
+    # CLI duration/strum/sample_rate bounds
+    assert runner.invoke(cli_mod.app, ["play", "note", "C4", "--duration", "65"]).exit_code != 0
+    assert runner.invoke(cli_mod.app, ["play", "chord", "C4", "E4", "--strum-ms", "6000"]).exit_code != 0
+    assert (
+        runner.invoke(
+            cli_mod.app, ["audio", "record", str(tmp / "bad.wav"), "--sample-rate", "999999"]
+        ).exit_code
+        != 0
+    )
+
+
+def test_mcp_edit_param_volatile_guard_and_allow_raw(isolated_env: dict[str, Any]) -> None:
+    hw: FakePC4Hardware = isolated_env["hw"]
+    tmp = isolated_env["tmp_path"]
+
+    # Verified volatile aliases & volatile spaces work without allow_raw
+    hw.transport.clear_history()
+    assert mcp_mod.kurzweil_edit_param("vast.alg.enter", 1)["mode"] == "nrpn"
+    assert mcp_mod.kurzweil_edit_param("system.mode", 0)["mode"] == "nrpn"
+    assert mcp_mod.kurzweil_edit_param("11.0.0.6", 1)["mode"] == "nrpn"
+    assert len(hw.transport.sent_messages) == 21
+
+    # Flash-committing vast.alg.save (alias & numeric), raw KSA, and unverified spaces are refused by default
+    hw.transport.clear_history()
+    with pytest.raises(SafetyViolationError, match="vast.alg.save"):
+        mcp_mod.kurzweil_edit_param("vast.alg.save", 1)
+    with pytest.raises(SafetyViolationError, match="vast.alg.save"):
+        mcp_mod.kurzweil_edit_param("11.0.0.7", 1)
+    with pytest.raises(SafetyViolationError, match="vast.alg.save"):
+        mcp_mod.kurzweil_edit_param("nrpn:11:0:0:0:7", 1)
+    with pytest.raises(SafetyViolationError, match="verified volatile spaces"):
+        mcp_mod.kurzweil_edit_param("nrpn:99:0:0:0:1", 1)
+    with pytest.raises(SafetyViolationError, match="allow_raw"):
+        mcp_mod.kurzweil_edit_param("11.0.0.6", 1, use_ksa=True)
+    assert hw.transport.sent_messages == []
+
+    # Raw NRPN/KSA remains available when allow_raw=True
+    assert mcp_mod.kurzweil_edit_param("nrpn:99:0:0:0:1", 5, allow_raw=True)["mode"] == "nrpn"
+    assert mcp_mod.kurzweil_edit_param("11.0.0.6", 5, use_ksa=True, allow_raw=True)["mode"] == "ksa"
+    assert mcp_mod.kurzweil_edit_param("vast.alg.save", 1, allow_raw=True)["mode"] == "nrpn"
+    assert len(hw.transport.sent_messages) == 7 + 9 + 7
+
+    # Cloning iterate also refuses flash-committing vast.alg.save
+    target_wav = tmp / "m05_target.wav"
+    sf.write(str(target_wav), _make_tone(261.6256, 48000, 0.25), 48000, subtype="FLOAT")
+    sdir = tmp / "m05_sess"
+    mcp_mod.kurzweil_clone_start(str(target_wav), session_dir=str(sdir))
+    with pytest.raises(SafetyViolationError, match="vast.alg.save"):
+        mcp_mod.kurzweil_clone_iterate(str(sdir), params={"vast.alg.save": 1})
+
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 import time
 from collections.abc import Iterator, Sequence
@@ -39,7 +40,7 @@ from kurzweil_control.config import (
 from kurzweil_control.midi.player import MidiPlayer, parse_note
 from kurzweil_control.midi.transport import RtMidiTransport
 from kurzweil_control.protocol.base import ObjectType, SynthMode
-from kurzweil_control.protocol.dx7_fm import decode_dx7_syx
+from kurzweil_control.protocol.dx7_fm import VMEM_TOTAL_SIZE, decode_dx7_syx
 from kurzweil_control.protocol.pc4 import PC4Adapter
 from kurzweil_control.protocol.safety import (
     OccupiedSlotError,
@@ -109,6 +110,75 @@ _VALID_OBJECT_TYPES: frozenset[str] = frozenset({"program", "multi", "fx_chain",
 _PROBEABLE_OBJECT_TYPES: frozenset[str] = frozenset({"program", "multi", "fx_chain"})
 _DEFAULT_SNIFF_LOG = Path("captures/pc4_sniff.jsonl")
 
+MAX_DURATION_S = 60.0
+MAX_STRUM_MS = 5000.0
+MAX_NOTES_COUNT = 32
+MAX_PARAM_SPECS = 32
+MAX_LIST_SPAN = 512
+MIN_SAMPLE_RATE_HZ = 8000
+MAX_SAMPLE_RATE_HZ = 192000
+
+
+def _validate_finite_float(
+    value: float,
+    name: str,
+    *,
+    min_val: float = 0.0,
+    max_val: float = MAX_DURATION_S,
+    strict_min: bool = False,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if strict_min:
+        if val <= min_val or val > max_val:
+            raise ValueError(f"{name} must be in ({min_val}, {max_val}], got {val}")
+    elif val < min_val or val > max_val:
+        raise ValueError(f"{name} must be in [{min_val}, {max_val}], got {val}")
+    return val
+
+
+def _resolve_list_bounds(
+    cfg: AppConfig,
+    id_start: int | None,
+    id_end: int | None,
+    *,
+    user_only: bool,
+    max_span: int = MAX_LIST_SPAN,
+    allow_large_scan: bool = False,
+) -> tuple[int, int]:
+    if id_start is not None and (isinstance(id_start, bool) or not 0 <= id_start <= 16383):
+        raise ValueError(f"id_start must be in 0..16383, got {id_start!r}")
+    if id_end is not None and (isinstance(id_end, bool) or not 0 <= id_end <= 16383):
+        raise ValueError(f"id_end must be in 0..16383, got {id_end!r}")
+
+    start = cfg.safety.factory_id_limit if (id_start is None and user_only) else (1 if id_start is None else id_start)
+    if user_only and start < cfg.safety.factory_id_limit:
+        start = cfg.safety.factory_id_limit
+
+    if id_end is None:
+        if user_only:
+            end = (
+                cfg.safety.scratch_id_max
+                if allow_large_scan
+                else min(start + max_span - 1, cfg.safety.scratch_id_max)
+            )
+        else:
+            end = min(start + 127, cfg.safety.factory_id_limit - 1)
+    else:
+        end = id_end
+
+    if end < start:
+        raise ValueError(f"id_end ({end}) must be >= id_start ({start})")
+    if not allow_large_scan and (end - start + 1) > max_span:
+        raise ValueError(
+            f"Scan range {start}..{end} ({end - start + 1} IDs) exceeds max {max_span}. "
+            "Narrow --start/--end or pass --allow-large-scan."
+        )
+    return start, end
+
 
 @dataclass
 class CliRuntime:
@@ -137,10 +207,12 @@ def parse_time_seconds(spec: str | float | int | None) -> float | None:
     """Parse seconds ('42.5') or timestamp ('0:42', '1:05.5', '0:01:05') into float seconds."""
     if spec is None:
         return None
+    if isinstance(spec, bool):
+        raise ValueError(f"Timestamp cannot be a boolean: {spec!r}")
     if isinstance(spec, (int, float)):
         val = float(spec)
-        if val < 0:
-            raise ValueError(f"Timestamp must be >= 0, got {val}")
+        if not math.isfinite(val) or val < 0:
+            raise ValueError(f"Timestamp must be finite and >= 0, got {val}")
         return val
     text = spec.strip()
     if not text:
@@ -157,8 +229,8 @@ def parse_time_seconds(spec: str | float | int | None) -> float | None:
             raise ValueError(f"Invalid timestamp: {spec!r}")
     except ValueError as exc:
         raise ValueError(f"Invalid timestamp {spec!r} (expected seconds or MM:SS)") from exc
-    if val < 0:
-        raise ValueError(f"Timestamp must be >= 0, got {spec!r}")
+    if not math.isfinite(val) or val < 0:
+        raise ValueError(f"Timestamp must be finite and >= 0, got {spec!r}")
     return val
 
 
@@ -697,6 +769,7 @@ def cmd_program_list(
     start: int | None = typer.Option(None, "--start", help="Starting Program ID."),
     end: int | None = typer.Option(None, "--end", help="Ending Program ID (inclusive)."),
     user_only: bool = typer.Option(False, "--user-only", help="Scan User IDs (>= 4096) only."),
+    allow_large_scan: bool = typer.Option(False, "--allow-large-scan", help="Allow scanning more than 512 IDs."),
     midi_port: str | None = typer.Option(None, "--midi-port"),
     sysex_id: int | None = typer.Option(None, "--sysex-id", min=0, max=127),
     as_json: bool = typer.Option(False, "--json"),
@@ -704,8 +777,17 @@ def cmd_program_list(
     """List existing Factory or User Programs in an ID range."""
     rt = _get_runtime(ctx, midi_port=midi_port, sysex_id=sysex_id, as_json=as_json)
     try:
+        eff_start, eff_end = _resolve_list_bounds(
+            rt.config, start, end, user_only=user_only, allow_large_scan=allow_large_scan
+        )
         with open_adapter(rt.midi_port, sysex_id=rt.sysex_id, config=rt.config) as adapter:
-            items = adapter.list_objects("program", user_only=user_only, id_start=start, id_end=end)
+            items = adapter.list_objects(
+                "program",
+                user_only=user_only,
+                id_start=eff_start,
+                id_end=eff_end,
+                max_scan=max(MAX_LIST_SPAN, eff_end - eff_start + 1) if allow_large_scan else MAX_LIST_SPAN,
+            )
     except Exception as exc:
         _fail(str(exc))
         return
@@ -820,6 +902,7 @@ def cmd_multi_list(
     start: int | None = typer.Option(None, "--start", help="Starting Multi ID."),
     end: int | None = typer.Option(None, "--end", help="Ending Multi ID (inclusive)."),
     user_only: bool = typer.Option(False, "--user-only", help="Scan User IDs (>= 4096) only."),
+    allow_large_scan: bool = typer.Option(False, "--allow-large-scan", help="Allow scanning more than 512 IDs."),
     midi_port: str | None = typer.Option(None, "--midi-port"),
     sysex_id: int | None = typer.Option(None, "--sysex-id", min=0, max=127),
     as_json: bool = typer.Option(False, "--json"),
@@ -827,8 +910,17 @@ def cmd_multi_list(
     """List existing Factory or User Multis in an ID range."""
     rt = _get_runtime(ctx, midi_port=midi_port, sysex_id=sysex_id, as_json=as_json)
     try:
+        eff_start, eff_end = _resolve_list_bounds(
+            rt.config, start, end, user_only=user_only, allow_large_scan=allow_large_scan
+        )
         with open_adapter(rt.midi_port, sysex_id=rt.sysex_id, config=rt.config) as adapter:
-            items = adapter.list_objects("multi", user_only=user_only, id_start=start, id_end=end)
+            items = adapter.list_objects(
+                "multi",
+                user_only=user_only,
+                id_start=eff_start,
+                id_end=eff_end,
+                max_scan=max(MAX_LIST_SPAN, eff_end - eff_start + 1) if allow_large_scan else MAX_LIST_SPAN,
+            )
     except Exception as exc:
         _fail(str(exc))
         return
@@ -1056,11 +1148,13 @@ def cmd_scratch_save_as(
                     if adapter.is_slot_empty(otype, candidate):
                         break
                     occupied.add(candidate)
-                target_slot = adapter.safety.allocate_scratch_slot(occupied_ids=occupied)
+                target_slot = adapter.safety.allocate_scratch_slot(
+                    occupied_ids=occupied, object_type=otype
+                )
                 try:
                     adapter.save_object_as(otype, target_slot, name, allow_overwrite_id=allow_overwrite_id)
                 finally:
-                    adapter.safety.release_scratch_slot(target_slot)
+                    adapter.safety.release_scratch_slot(target_slot, object_type=otype)
             else:
                 # Factory IDs fail immediately before probing; User IDs verify occupancy first
                 _ensure_slot_checked(adapter, otype, slot, allow_overwrite_id=allow_overwrite_id)
@@ -1124,6 +1218,11 @@ def cmd_fm_import_dx7(
     ctx: typer.Context,
     syx_file: Annotated[Path, typer.Argument(help="Path to a Yamaha DX7 VCED (163B) or VMEM (4104B) .syx file.")],
     no_verify_checksum: bool = typer.Option(False, "--no-verify-checksum", help="Skip DX7 checksum verification."),
+    allow_bulk_vmem: bool = typer.Option(
+        False,
+        "--allow-bulk-vmem",
+        help="Explicitly allow transmitting a 32-voice 4104-byte DX7 VMEM bulk bank (may write User memory).",
+    ),
     midi_port: str | None = typer.Option(None, "--midi-port"),
     sysex_id: int | None = typer.Option(None, "--sysex-id", min=0, max=127),
     as_json: bool = typer.Option(False, "--json"),
@@ -1133,10 +1232,23 @@ def cmd_fm_import_dx7(
     try:
         if not syx_file.is_file():
             raise FileNotFoundError(f"DX7 SysEx file not found: {syx_file}")
+        file_size = syx_file.stat().st_size
+        if file_size > VMEM_TOTAL_SIZE:
+            raise ValueError(
+                f"DX7 SysEx file too large ({file_size} bytes; max {VMEM_TOTAL_SIZE} bytes): {syx_file}"
+            )
         raw = syx_file.read_bytes()
         patches = decode_dx7_syx(raw, verify_checksum=not no_verify_checksum)
+        if len(raw) == VMEM_TOTAL_SIZE and not allow_bulk_vmem:
+            raise SafetyViolationError(
+                "Refusing to transmit 32-voice DX7 VMEM bulk bank (4104 bytes) without --allow-bulk-vmem."
+            )
         with open_adapter(rt.midi_port, sysex_id=rt.sysex_id, config=rt.config) as adapter:
-            adapter.send_dx7_sysex(raw, verify_checksum=not no_verify_checksum)
+            adapter.send_dx7_sysex(
+                raw,
+                verify_checksum=not no_verify_checksum,
+                allow_bulk_vmem=allow_bulk_vmem,
+            )
     except Exception as exc:
         _fail(str(exc))
         return
@@ -1216,6 +1328,8 @@ def cmd_play_note(
         as_json=as_json,
     )
     try:
+        _validate_finite_float(duration, "duration", min_val=0.01, max_val=MAX_DURATION_S)
+        _validate_finite_float(release, "release", min_val=0.0, max_val=MAX_DURATION_S)
         midi_note = parse_note(note)
         captured: CapturedAudio | None = None
         with open_adapter(rt.midi_port, sysex_id=rt.sysex_id, config=rt.config) as adapter:
@@ -1284,6 +1398,10 @@ def cmd_play_chord(
         as_json=as_json,
     )
     try:
+        _validate_finite_float(duration, "duration", min_val=0.01, max_val=MAX_DURATION_S)
+        _validate_finite_float(strum_ms, "strum_ms", min_val=0.0, max_val=MAX_STRUM_MS)
+        if len(notes) > MAX_NOTES_COUNT:
+            raise ValueError(f"Too many chord notes ({len(notes)}; max {MAX_NOTES_COUNT}).")
         parsed = [parse_note(n) for n in notes]
         captured: CapturedAudio | None = None
         total_hold = duration + (strum_ms / 1000.0) * max(0, len(parsed) - 1)
@@ -1362,7 +1480,10 @@ def cmd_play_sweep(
         as_json=as_json,
     )
     try:
+        _validate_finite_float(duration, "duration", min_val=0.05, max_val=MAX_DURATION_S)
         note_list = [n.strip() for n in notes.split(",") if n.strip()]
+        if len(note_list) > MAX_NOTES_COUNT:
+            raise ValueError(f"Too many sweep notes ({len(note_list)}; max {MAX_NOTES_COUNT}).")
         vel_list = _parse_int_list(velocities)
         captured: CapturedAudio | None = None
         if kind == "velocity":
@@ -1476,6 +1597,7 @@ def cmd_audio_probe_inputs(
         as_json=as_json,
     )
     try:
+        _validate_finite_float(duration, "duration", min_val=0.1, max_val=MAX_DURATION_S)
         midi_note = parse_note(note)
         if no_midi:
             res = _probe_inputs_hook(
@@ -1546,6 +1668,7 @@ def cmd_audio_record(
     """Record directly from the configured audio interface and 1-indexed L/R channels."""
     rt = _get_runtime(ctx, audio_device=audio_device, input_channels=input_channels, as_json=as_json)
     try:
+        _validate_finite_float(duration, "duration", min_val=0.05, max_val=MAX_DURATION_S)
         sr_spec: int | Literal["auto"]
         if sample_rate is None:
             sr_spec = rt.config.audio.sample_rate
@@ -1553,6 +1676,10 @@ def cmd_audio_record(
             sr_spec = "auto"
         else:
             sr_spec = int(sample_rate)
+            if not MIN_SAMPLE_RATE_HZ <= sr_spec <= MAX_SAMPLE_RATE_HZ:
+                raise ValueError(
+                    f"sample_rate must be in {MIN_SAMPLE_RATE_HZ}..{MAX_SAMPLE_RATE_HZ}, got {sr_spec}"
+                )
         engine = create_capture_engine(rt.audio_device, rt.input_channels, sr_spec)
         captured = engine.record_duration(duration)
         saved = captured.save_wav(out_wav)
@@ -1797,6 +1924,8 @@ def cmd_clone_optimize(
     try:
         session = _load_cloning_session(session_dir)
         specs = [_parse_param_spec(p) for p in params.split(",") if p.strip()]
+        if not specs or len(specs) > MAX_PARAM_SPECS:
+            raise ValueError(f"Expected 1..{MAX_PARAM_SPECS} parameter specs, got {len(specs)}.")
         dev = rt.audio_device if rt.audio_device_explicit else session.config.audio_device
         chans = rt.input_channels if rt.input_channels_explicit else session.config.input_channels
         engine = create_capture_engine(dev, chans, session.config.sample_rate)
@@ -1857,8 +1986,11 @@ def cmd_clone_verify(
         as_json=as_json,
     )
     try:
+        _validate_finite_float(duration, "duration", min_val=0.1, max_val=MAX_DURATION_S)
         session = _load_cloning_session(session_dir)
         midi_notes = [parse_note(n.strip()) for n in notes.split(",") if n.strip()]
+        if len(midi_notes) > MAX_NOTES_COUNT:
+            raise ValueError(f"Too many verification notes ({len(midi_notes)}; max {MAX_NOTES_COUNT}).")
         vel_list = _parse_int_list(velocities)
         dev = rt.audio_device if rt.audio_device_explicit else session.config.audio_device
         chans = rt.input_channels if rt.input_channels_explicit else session.config.input_channels

@@ -13,11 +13,16 @@ from kurzweil_control.midi.transport import (
     SysExResponderTimeoutError,
 )
 from kurzweil_control.models.fm import FmPatch
+from kurzweil_control.protocol.bitstream import build_pc4_frame, pack_7bit_lsb
 from kurzweil_control.protocol.dx7_fm import encode_vced, encode_vmem
 from kurzweil_control.protocol.pc4 import PC4Adapter
 from kurzweil_control.protocol.pc4_opcodes import (
+    FLASH_COMMIT_NRPN_ALIASES,
+    NAMED_NRPN_ALIASES,
+    PC4_ASCII_NAME_LENGTH,
     PC4_MODE_ROM_USER,
     PC4_OMNI_DEVICE_ID,
+    VERIFIED_FXBOX_COMMANDS,
     PC4ControlCommand,
     PC4FXChainSection,
     PC4MasterSection,
@@ -32,6 +37,7 @@ from kurzweil_control.protocol.pc4_opcodes import (
     build_delete_object,
     build_dump_request,
     build_dump_send,
+    build_fxbox_command,
     build_get_channel,
     build_ksa_messages,
     build_mode_multi,
@@ -46,6 +52,7 @@ from kurzweil_control.protocol.pc4_opcodes import (
     decode_signed_offset14,
     decode_u14_be,
     decode_u14_le,
+    encode_ascii_name,
     encode_signed_offset14,
     encode_u14_be,
     encode_u14_le,
@@ -61,6 +68,7 @@ from kurzweil_control.protocol.safety import (
     OccupiedSlotError,
     OutOfBoundsError,
     SafetyGuard,
+    SafetyViolationError,
 )
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
@@ -69,6 +77,29 @@ VERIFIED_DIR = FIXTURES_DIR / "pc4_verified"
 
 def _load_fixture(path: Path) -> bytes:
     return path.read_bytes()
+
+
+def _make_mock_section_response(
+    cmd: PC4SectionCommand,
+    object_id: int,
+    payload_8bit: bytes,
+    *,
+    mode_or_ch: int = PC4_MODE_ROM_USER,
+    section: int = 0,
+    sub_idx: int = 0,
+    status: int = PC4Status.OK,
+    name: str | None = None,
+    device_id: int = 0,
+) -> bytes:
+    """Build a synthetic synth RX section response frame (byte 11 is status, not TX flag)."""
+    id_hi, id_lo = encode_u14_be(object_id)
+    encoded = bytearray()
+    if name is not None:
+        encoded.extend(encode_ascii_name(name, PC4_ASCII_NAME_LENGTH))
+    if payload_8bit:
+        encoded.extend(pack_7bit_lsb(payload_8bit))
+    body = bytes([id_hi, id_lo, mode_or_ch, section, sub_idx, status]) + bytes(encoded)
+    return build_pc4_frame(device_id, int(cmd), body)
 
 
 # ---------------------------------------------------------------------------
@@ -209,10 +240,13 @@ def test_dump_send_roundtrip_named_and_unnamed() -> None:
         payload,
         mode_or_ch=PC4_MODE_ROM_USER,
         section=PC4ProgramSection.COMMON,
-        flag=PC4Status.OK,
+        flag=0x00,
         name="Warm Analog Pad",
     )
-    parsed = parse_section_response(frame_named)
+    assert frame_named[11] == 0x00
+    # Synthesize synth RX response (status=0x01) from same payload for parser check
+    rx_named = bytes([*frame_named[:11], int(PC4Status.OK), *frame_named[12:]])
+    parsed = parse_section_response(rx_named)
     assert parsed.is_ok
     assert parsed.object_id == 4900
     assert parsed.name == "Warm Analog Pad"
@@ -225,13 +259,26 @@ def test_dump_send_roundtrip_named_and_unnamed() -> None:
         mode_or_ch=0,
         section=PC4ProgramSection.VAST_LAYER,
         sub_idx=2,
-        flag=PC4Status.OK,
+        flag=0x11,
     )
-    parsed_l = parse_section_response(frame_layer)
+    assert frame_layer[11] == 0x11
+    rx_layer = bytes([*frame_layer[:11], int(PC4Status.OK), *frame_layer[12:]])
+    parsed_l = parse_section_response(rx_layer)
     assert parsed_l.name is None
     assert parsed_l.mode_or_ch == 0
     assert parsed_l.sub_idx == 2
     assert parsed_l.payload_8bit == payload
+
+    # Unverified Dump_Send flags (e.g. 0x01, 0x20) are strictly rejected (C-01)
+    for bad_flag in (0x01, 0x02, 0x20, 0x7F):
+        with pytest.raises(ValueError, match="flag"):
+            build_dump_send(
+                PC4SectionCommand.PROGRAM,
+                4900,
+                b"",
+                section=PC4ProgramSection.COMMON,
+                flag=bad_flag,
+            )
 
 
 def test_object_manager_5a_encoding_and_decoding() -> None:
@@ -321,22 +368,22 @@ def _make_mock_pc4() -> tuple[MockMidiTransport, PC4Adapter]:
     u4121_info = _load_fixture(VERIFIED_DIR / "user4121_info_rx_0.syx")
     empty4900 = _load_fixture(VERIFIED_DIR / "scratch4900_info_rx_0.syx")
 
-    u4121_comm = build_dump_send(
+    u4121_comm = _make_mock_section_response(
         PC4SectionCommand.PROGRAM,
         4121,
         b"\x01\x02\x03\x04",
         mode_or_ch=PC4_MODE_ROM_USER,
         section=PC4ProgramSection.COMMON,
-        flag=PC4Status.OK,
+        status=PC4Status.OK,
         name="Funkensteinz'AHP",
     )
-    u4151_comm = build_dump_send(
+    u4151_comm = _make_mock_section_response(
         PC4SectionCommand.PROGRAM,
         4151,
         b"\x05\x06\x07\x08",
         mode_or_ch=PC4_MODE_ROM_USER,
         section=PC4ProgramSection.COMMON,
-        flag=PC4Status.OK,
+        status=PC4Status.OK,
         name="Hybrid Synbrass",
     )
 
@@ -659,7 +706,9 @@ def test_flag_0x11_safety_guard_and_commit_edit_buffer_program() -> None:
         adapter.commit_edit_buffer_program(4900, "BoolCh", channel=True)  # type: ignore[arg-type]
     assert transport.sent_messages == []
 
-    # Empty scratch slot 4900 on channel 8 emits exact 33-byte Write_Prog_Obj frame
+    # Probe empty scratch slot 4900 first, then verify exact 33-byte Write_Prog_Obj commit frame
+    assert adapter.is_slot_empty("program", 4900) is True
+    transport.clear_history()
     adapter.commit_edit_buffer_program(4900, "AI_TEST_TMP", channel=8)
     expected_name = b"AI_TEST_TMP".ljust(20, b"\x00")
     expected_frame = (
@@ -687,8 +736,15 @@ def test_adapter_send_dx7_sysex_validation() -> None:
     vmem = encode_vmem([voice])
 
     transport.clear_history()
-    adapter.send_dx7_sysex(vced)
-    adapter.send_dx7_sysex(vmem)
+    assert adapter.send_dx7_sysex(vced) == "vced"
+    assert transport.sent_messages == [vced]
+
+    # H-06: 4104-byte VMEM bulk banks are rejected unless allow_bulk_vmem=True
+    with pytest.raises(SafetyViolationError, match="allow_bulk_vmem"):
+        adapter.send_dx7_sysex(vmem)
+    assert transport.sent_messages == [vced]
+
+    assert adapter.send_dx7_sysex(vmem, allow_bulk_vmem=True) == "vmem"
     assert transport.sent_messages == [vced, vmem]
 
     with pytest.raises(ValueError, match="163B"):
@@ -697,6 +753,144 @@ def test_adapter_send_dx7_sysex_validation() -> None:
         bad = bytearray(vced)
         bad[1] = 0x07
         adapter.send_dx7_sysex(bytes(bad))
+
+
+def test_security_c01_opcode_allowlists_and_master_write_ban() -> None:
+    """C-01: Prevent cmd=0x5A DELETE smuggling, MASTER global flash writes, and unverified opcodes."""
+    transport, adapter = _make_mock_pc4()
+    transport.clear_history()
+
+    # Exact C-01 attack: smuggle 0x5A 0x07 Factory Multi DELETE through write_object_section
+    with pytest.raises(OutOfBoundsError):
+        adapter.write_object_section(
+            0x5A,
+            0x07 << 7,
+            0x01,
+            b"",
+            sub_idx=0x01,
+            mode_or_ch=0x0A,
+            flag=0x00,
+        )
+
+    # Master global settings (cmd 0x04) are read-only; write_object_section refuses with SafetyViolationError
+    with pytest.raises(SafetyViolationError, match="Master/Global"):
+        adapter.write_object_section(
+            PC4SectionCommand.MASTER,
+            0,
+            PC4MasterSection.MIDI,
+            b"\x00\x01",
+            mode_or_ch=0,
+        )
+
+    # Unverified section commands and unverified section numbers rejected in opcodes and adapter
+    with pytest.raises(ValueError, match="Unverified PC4 section command"):
+        build_dump_request(0x5A, 1)
+    with pytest.raises(ValueError, match="Unverified PC4 section command"):
+        build_dump_send(0x5A, 4900, b"")
+    with pytest.raises(OutOfBoundsError):
+        adapter.read_object_section(0x5A, 1, 0)
+    with pytest.raises(ValueError, match="Unverified section"):
+        build_dump_request(PC4SectionCommand.PROGRAM, 1, section=0x08)
+    with pytest.raises(ValueError, match="Unverified section"):
+        build_dump_send(PC4SectionCommand.FX_CHAIN, 4900, b"", section=0x02)
+    with pytest.raises(OutOfBoundsError):
+        adapter.read_object_section(PC4SectionCommand.PROGRAM, 1, 0x08)
+    with pytest.raises(OutOfBoundsError):
+        adapter.write_object_section(PC4SectionCommand.PROGRAM, 4900, 0x08, b"")
+    with pytest.raises(OutOfBoundsError):
+        adapter.write_object_section(
+            PC4SectionCommand.PROGRAM, 4900, PC4ProgramSection.COMMON, b"", flag=0x01
+        )
+
+    # FX-box commands restricted strictly to the 7 verified FXBOX_* opcodes
+    for bad_fx_cmd in (
+        PC4ControlCommand.SELECT_PROGRAM,
+        PC4ControlCommand.MODE_MULTI,
+        PC4ControlCommand.SET_CHANNEL,
+        0x5A,
+    ):
+        with pytest.raises(ValueError, match="FX box"):
+            build_fxbox_command(bad_fx_cmd, 0, 0)  # type: ignore[arg-type]
+        with pytest.raises(OutOfBoundsError):
+            adapter.send_fxbox_control(bad_fx_cmd, 0, 0)  # type: ignore[arg-type]
+
+    assert transport.sent_messages == []
+
+    # All 7 verified FXBOX opcodes succeed
+    for good_fx_cmd in VERIFIED_FXBOX_COMMANDS:
+        adapter.send_fxbox_control(good_fx_cmd, 0, 1)
+    assert len(transport.sent_messages) == 7
+
+
+def test_security_h02_fail_closed_auto_probe_and_cross_type_isolation() -> None:
+    """H-02: Fresh SafetyGuard fails closed via auto-probe; Multi checks cannot unprotect Program."""
+    transport, adapter = _make_mock_pc4()
+    # Replace safety with a FRESH empty SafetyGuard (nothing pre-populated!)
+    fresh_adapter = PC4Adapter(transport, device_id=0, safety=SafetyGuard())
+    transport.clear_history()
+
+    # Every flash write/save/delete on occupied Program 4121 auto-probes and refuses!
+    for op in (
+        lambda: fresh_adapter.save_object_as("program", 4121, "Clobber"),
+        lambda: fresh_adapter.save_object("program", 4121),
+        lambda: fresh_adapter.write_object("program", 4121, b"\x01\x02"),
+        lambda: fresh_adapter.commit_edit_buffer_program(4121, "Clobber", channel=0),
+        lambda: fresh_adapter.delete_object("program", 4121),
+    ):
+        with pytest.raises(OccupiedSlotError):
+            op()
+
+    # Only read probe (cmd=0x02, mode=0x20, len=13) was ever sent — zero 0x5A or Dump_Send frames!
+    assert len(transport.sent_messages) == 1
+    assert transport.sent_messages[0][5] == int(PC4SectionCommand.PROGRAM)
+    assert len(transport.sent_messages[0]) == 13
+
+    # Cross-type isolation: probing empty Multi 4121 must NOT unprotect occupied Program 4121!
+    assert fresh_adapter.is_slot_empty("multi", 4121) is True
+    assert fresh_adapter.safety.is_verified_empty(4121, object_type="multi") is True
+    assert fresh_adapter.safety.is_occupied(4121, object_type="program") is True
+    with pytest.raises(OccupiedSlotError):
+        fresh_adapter.save_object_as("program", 4121, "CrossTypeAttack")
+
+    # Unprobeable types (keymap/song) fail closed unless explicit allow_overwrite_id / allow_delete_id
+    transport.clear_history()
+    with pytest.raises(OccupiedSlotError):
+        fresh_adapter.save_object_as("keymap", 4900, "Keymap")
+    with pytest.raises(OccupiedSlotError):
+        fresh_adapter.delete_object("song", 4900)
+    assert transport.sent_messages == []
+
+    # Explicit override permits unprobeable User slot (while Factory IDs still refuse)
+    with pytest.raises(FactoryOverwriteError):
+        fresh_adapter.save_object_as("keymap", 100, "Factory", allow_overwrite_id=100)
+    fresh_adapter.save_object_as("keymap", 4900, "Approved", allow_overwrite_id=4900)
+    assert len(transport.sent_messages) == 1
+
+
+def test_security_h04_list_objects_max_scan_and_m05_flash_commit_nrpn() -> None:
+    """H-04: list_objects enforces max_scan cap; M-05: vast.alg.save removed from volatile aliases."""
+    transport, adapter = _make_mock_pc4()
+    transport.clear_history()
+
+    # H-04: Unbounded 0..16383 scan rejected before transmitting a single SysEx frame
+    with pytest.raises(ValueError, match="max_scan"):
+        adapter.list_objects("program", id_start=0, id_end=16383)
+    with pytest.raises(ValueError, match="max_scan"):
+        adapter.list_objects("program", id_start=4096, id_end=4608)  # 513 > 512
+    assert transport.sent_messages == []
+
+    # M-05: vast.alg.save is NOT in volatile NAMED_NRPN_ALIASES and rejected by default
+    assert "vast.alg.save" not in NAMED_NRPN_ALIASES
+    assert "vast.alg.save" in FLASH_COMMIT_NRPN_ALIASES
+    with pytest.raises(ValueError, match="Unsupported PC4 NRPN"):
+        parse_nrpn_path("vast.alg.save")
+    with pytest.raises(ValueError, match="Unsupported PC4 NRPN"):
+        adapter.set_edit_param("vast.alg.save", 1)
+    assert transport.sent_messages == []
+
+    # Explicit opt-in still resolves FLASH_COMMIT_NRPN_ALIASES
+    save_addr = parse_nrpn_path("vast.alg.save", allow_flash_commit=True)
+    assert (save_addr.space, save_addr.param_lo) == (0x0B, 0x07)
 
 
 # ---------------------------------------------------------------------------

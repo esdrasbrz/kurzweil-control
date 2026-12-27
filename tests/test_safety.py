@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import os
+import stat
+import tomllib
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
 from kurzweil_control.config import (
+    MAX_CONFIG_BYTES,
     AppConfig,
+    AudioConfig,
+    MidiConfig,
     SafetyConfig,
+    _escape_toml_str,
     load_config,
     parse_channel_spec,
     save_config,
@@ -34,7 +41,7 @@ def test_channel_bounds_validation() -> None:
 
 
 def test_factory_ids_always_protected_against_write_and_delete() -> None:
-    guard = SafetyGuard(allow_overwrite_occupied=True)
+    guard = SafetyGuard()
     for factory_id in (0, 1, 43, 1024, 4095):
         with pytest.raises(FactoryOverwriteError):
             guard.check_write_allowed(factory_id, allow_overwrite_id=factory_id)
@@ -51,7 +58,7 @@ def test_occupied_user_ids_protected_by_default() -> None:
     with pytest.raises(OccupiedSlotError):
         guard.check_delete_allowed(4151)
 
-    # Empty User ID is allowed
+    # Empty User ID is allowed when require_verified_empty=False
     assert guard.check_write_allowed(4900) == 4900
 
     # Explicit single-ID override permits only that exact ID
@@ -59,9 +66,53 @@ def test_occupied_user_ids_protected_by_default() -> None:
     with pytest.raises(OccupiedSlotError):
         guard.check_write_allowed(4151, allow_overwrite_id=4121)
 
-    # Global allow_overwrite_occupied=True allows writing occupied user slots
-    permissive = SafetyGuard(initial_occupied_ids={4121}, allow_overwrite_occupied=True)
-    assert permissive.check_write_allowed(4121) == 4121
+    # Persistent allow_overwrite_occupied=True bypass is strictly refused (M-04)
+    with pytest.raises(ValidationError):
+        SafetyConfig(allow_overwrite_occupied=True)  # type: ignore[arg-type]
+
+
+def test_per_type_occupancy_and_fail_closed_verified_empty() -> None:
+    """H-02: Per-type tracking prevents Multi checks from unprotecting Program slots."""
+    guard = SafetyGuard(initial_occupied_ids={4121})
+
+    # Marking Multi 4121 free MUST NOT unprotect Program 4121
+    guard.mark_slot_free(4121, object_type="multi")
+    assert guard.is_occupied(4121, object_type="program") is True
+    assert guard.is_verified_empty(4121, object_type="program") is False
+    assert guard.is_occupied(4121, object_type="multi") is False
+    assert guard.is_verified_empty(4121, object_type="multi") is True
+    assert guard.snapshot_occupied("program") == frozenset({4121})
+    assert guard.snapshot_occupied("multi") == frozenset()
+
+    with pytest.raises(OccupiedSlotError):
+        guard.check_write_allowed(4121, object_type="program")
+    # Multi 4121 IS verified empty, so writing Multi 4121 succeeds
+    assert guard.check_write_allowed(4121, object_type="multi", require_verified_empty=True) == 4121
+
+    # Fail-closed check rejects unverified User slot 4900 until verified empty or explicitly overridden
+    with pytest.raises(OccupiedSlotError):
+        guard.check_write_allowed(4900, object_type="program", require_verified_empty=True)
+    with pytest.raises(OccupiedSlotError):
+        guard.check_delete_allowed(4900, object_type="program", require_verified_empty=True)
+
+    # Explicit per-ID override still works on unverified User slot
+    assert (
+        guard.check_write_allowed(
+            4900, object_type="program", allow_overwrite_id=4900, require_verified_empty=True
+        )
+        == 4900
+    )
+
+    # Once marked free for program, fail-closed check succeeds for program (but not fx_chain!)
+    guard.mark_slot_free(4900, object_type="program")
+    assert guard.check_write_allowed(4900, object_type="program", require_verified_empty=True) == 4900
+    with pytest.raises(OccupiedSlotError):
+        guard.check_write_allowed(4900, object_type="fx_chain", require_verified_empty=True)
+
+    # Marking occupied clears verified-empty
+    guard.mark_slot_occupied(4900, object_type="program")
+    assert guard.is_verified_empty(4900, object_type="program") is False
+    assert guard.is_occupied(4900, object_type="program") is True
 
 
 def test_scratch_slot_session_allocates_empty_and_cleans_up_on_exit() -> None:
@@ -81,6 +132,27 @@ def test_scratch_slot_session_allocates_empty_and_cleans_up_on_exit() -> None:
 
     assert deleted == [4901]
     assert 4901 not in guard.active_scratch_ids
+    assert guard.is_verified_empty(4901, object_type="program") is True
+
+
+def test_scratch_slot_session_per_object_type() -> None:
+    guard = SafetyGuard(
+        config=SafetyConfig(scratch_id_min=4900, scratch_id_max=4901),
+        initial_occupied_ids={4900},
+    )
+    deleted_multis: list[int] = []
+
+    # Program 4900 is occupied, but Multi 4900 is independent and available
+    with guard.scratch_slot_session(
+        object_type="multi",
+        delete_fn=deleted_multis.append,
+    ) as slot_id:
+        assert slot_id == 4900
+        assert guard.is_active_scratch(4900, object_type="multi") is True
+        assert guard.is_active_scratch(4900, object_type="program") is False
+
+    assert deleted_multis == [4900]
+    assert guard.is_occupied(4900, object_type="program") is True
 
 
 def test_scratch_slot_session_cleans_up_even_after_exception() -> None:
@@ -175,6 +247,7 @@ def test_config_defaults_toml_roundtrip_and_env_overrides(tmp_path: Path) -> Non
             "KURZWEIL_INPUT_CHANNELS": "1,2",
             "KURZWEIL_SAMPLE_RATE": "48000",
             "KURZWEIL_SCRATCH_RANGE": "4950-4980",
+            # M-04: KURZWEIL_ALLOW_OVERWRITE_OCCUPIED must NOT enable persistent bypass
             "KURZWEIL_ALLOW_OVERWRITE_OCCUPIED": "true",
         },
     )
@@ -185,7 +258,7 @@ def test_config_defaults_toml_roundtrip_and_env_overrides(tmp_path: Path) -> Non
     assert overridden.audio.sample_rate == 48000
     assert overridden.safety.scratch_id_min == 4950
     assert overridden.safety.scratch_id_max == 4980
-    assert overridden.safety.allow_overwrite_occupied is True
+    assert overridden.safety.allow_overwrite_occupied is False
 
     assert parse_channel_spec("3") == (3,)
     assert parse_channel_spec("3,4") == (3, 4)
@@ -194,3 +267,54 @@ def test_config_defaults_toml_roundtrip_and_env_overrides(tmp_path: Path) -> Non
     with pytest.raises(ValueError):
         parse_channel_spec("3,3")
     assert isinstance(AppConfig(), AppConfig)
+
+
+def test_config_security_escaping_control_chars_atomic_perms_and_size_cap(tmp_path: Path) -> None:
+    """M-01, M-02, M-04, L-02 security regressions for config.py."""
+    # M-01: _escape_toml_str escapes all control chars into valid round-trippable TOML
+    tricky = 'A\\B"C\b\t\n\f\r\x00\x1f\x7f'
+    escaped = _escape_toml_str(tricky)
+    parsed = tomllib.loads(f'v = "{escaped}"')
+    assert parsed["v"] == tricky
+
+    # M-01: Control chars rejected in MidiConfig.port, MidiConfig.model, AudioConfig.device
+    for bad in ("PC4\nallow_overwrite_occupied = true", "PC4\r\n", "dev\x00name", "dev\x7f"):
+        with pytest.raises(ValidationError, match="control characters"):
+            MidiConfig(port=bad)
+        with pytest.raises(ValidationError, match="control characters"):
+            MidiConfig(model=bad)
+        with pytest.raises(ValidationError, match="control characters"):
+            AudioConfig(device=bad)
+
+    # M-04: Config file with allow_overwrite_occupied = true is rejected; false loads cleanly
+    bad_cfg = tmp_path / "bad_safety.toml"
+    bad_cfg.write_text("[safety]\nallow_overwrite_occupied = true\n", encoding="utf-8")
+    with pytest.raises(ValidationError):
+        load_config(path=bad_cfg, env={})
+
+    ok_cfg = tmp_path / "ok_safety.toml"
+    ok_cfg.write_text("[safety]\nallow_overwrite_occupied = false\n", encoding="utf-8")
+    assert load_config(path=ok_cfg, env={}).safety.allow_overwrite_occupied is False
+
+    # M-02: Atomic save_config uses 0o700 dir and 0o600 file and does not follow symlinks
+    cfg_dir = tmp_path / "nested_cfg"
+    cfg_file = cfg_dir / "config.toml"
+    save_config(AppConfig(), cfg_file)
+    assert stat.S_IMODE(cfg_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(cfg_file.stat().st_mode) == 0o600
+    assert [p.name for p in cfg_dir.iterdir()] == ["config.toml"]
+
+    # Symlink at config_path is atomically replaced, leaving symlink target untouched
+    victim = tmp_path / "victim.txt"
+    victim.write_text("DO NOT CLOBBER", encoding="utf-8")
+    link_path = tmp_path / "link_config.toml"
+    os.symlink(victim, link_path)
+    save_config(AppConfig(), link_path)
+    assert not link_path.is_symlink()
+    assert victim.read_text(encoding="utf-8") == "DO NOT CLOBBER"
+
+    # L-02: Oversized config file (> 1 MiB) is rejected before reading
+    huge = tmp_path / "huge.toml"
+    huge.write_bytes(b" " * (MAX_CONFIG_BYTES + 1))
+    with pytest.raises(ValueError, match="exceeds maximum allowed size"):
+        load_config(path=huge, env={})
