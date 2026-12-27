@@ -15,6 +15,7 @@ from kurzweil_control.audio.capture import (
     AudioCaptureError,
     AudioPermissionError,
     CapturedAudio,
+    PersistentCaptureSession,
     check_tcc_all_zero,
     compute_level_stats,
 )
@@ -40,6 +41,7 @@ __all__ = [
     "ChannelMeterResult",
     "InputProbeResult",
     "OnsetResult",
+    "PersistentCaptureSession",
     "align_to_reference",
     "check_tcc_all_zero",
     "compute_level_stats",

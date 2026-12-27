@@ -6,16 +6,21 @@ import json
 from pathlib import Path
 
 import librosa
-import matplotlib
 import numpy as np
 import soundfile as sf
 from pydantic import BaseModel
 
-matplotlib.use("Agg")
-from matplotlib import pyplot as plt  # noqa: E402
-
-from kurzweil_control.audio.align import align_to_reference, ensure_stereo, to_mono  # noqa: E402
-from kurzweil_control.cloning.metrics import ComparisonReport, compare_audio  # noqa: E402
+from kurzweil_control.audio.align import (
+    AlignmentResult,
+    align_to_reference,
+    ensure_stereo,
+    to_mono,
+)
+from kurzweil_control.cloning.metrics import (
+    ComparisonReport,
+    PrecomputedTarget,
+    compare_audio,
+)
 
 _EPS = 1e-10
 
@@ -92,6 +97,11 @@ def render_comparison_plot(
     times = np.arange(db_t.shape[1]) * (hop / sr)
     mel_freqs = librosa.mel_frequencies(n_mels=96, fmin=20.0, fmax=fmax)
     extent = [0.0, float(times[-1]) if times.size else 1.0, float(mel_freqs[0]), float(mel_freqs[-1])]
+
+    import matplotlib
+
+    matplotlib.use("Agg")
+    from matplotlib import pyplot as plt
 
     fig, axes = plt.subplots(2, 2, figsize=(13, 8.5), dpi=130)
     try:
@@ -173,6 +183,8 @@ def generate_iteration_artifacts(
     iteration: int,
     *,
     report: ComparisonReport | None = None,
+    aligned: AlignmentResult | None = None,
+    precomputed_target: PrecomputedTarget | None = None,
     hold_s: float | None = None,
     max_lag_ms: float = 30.0,
 ) -> tuple[IterationArtifacts, ComparisonReport]:
@@ -181,7 +193,8 @@ def generate_iteration_artifacts(
     out.mkdir(parents=True, exist_ok=True)
     prefix = f"iter_{iteration:03d}"
 
-    aligned = align_to_reference(target, candidate, sr, max_lag_ms=max_lag_ms, normalize_loudness=True)
+    if aligned is None:
+        aligned = align_to_reference(target, candidate, sr, max_lag_ms=max_lag_ms, normalize_loudness=True)
     if report is None:
         report = compare_audio(
             aligned.target,
@@ -189,6 +202,7 @@ def generate_iteration_artifacts(
             sr,
             align=False,
             hold_s=hold_s,
+            precomputed_target=precomputed_target,
         )
         report.alignment_lag_ms = aligned.lag_ms
         report.loudness_gain_db = aligned.gain_db

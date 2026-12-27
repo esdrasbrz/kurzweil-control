@@ -893,6 +893,117 @@ def test_security_h04_list_objects_max_scan_and_m05_flash_commit_nrpn() -> None:
     assert (save_addr.space, save_addr.param_lo) == (0x0B, 0x07)
 
 
+def test_find_first_empty_user_slot_and_verify_saved_object() -> None:
+    """find_first_empty_user_slot uses O(log N) probes and save_program_to_user_slot verifies readback."""
+    from kurzweil_control.midi.transport import MockMidiTransport, SysExError
+    from kurzweil_control.protocol.bitstream import build_pc4_frame
+    from kurzweil_control.protocol.pc4_opcodes import (
+        PC4_SYSEX_PREFIX,
+        PC4ControlCommand,
+        decode_u14_be,
+        encode_ascii_name,
+        encode_u14_be,
+    )
+
+    occupied = set(range(4096, 4259))  # 163 contiguous occupied User slots (4096..4258)
+    persisted: dict[int, str] = {pid: f"User_{pid}" for pid in occupied}
+    persist_writes = True
+
+    transport = MockMidiTransport()
+
+    def _responder(raw: bytes) -> bytes | None:
+        if not raw.startswith(PC4_SYSEX_PREFIX) or len(raw) < 7:
+            return None
+        cmd = raw[5]
+        if cmd == int(PC4ControlCommand.GET_CHANNEL):
+            return build_pc4_frame(0, cmd, bytes([0, 0, 0, 0, 0, 8]))
+        if cmd == int(PC4SectionCommand.PROGRAM):
+            oid = decode_u14_be(raw[6], raw[7])
+            if len(raw) == 13:
+                hi, lo = encode_u14_be(oid)
+                if oid in persisted:
+                    body = bytes([hi, lo, raw[8], raw[9], raw[10], int(PC4Status.OK)]) + encode_ascii_name(persisted[oid])
+                else:
+                    body = bytes([hi, lo, raw[8], raw[9], raw[10], int(PC4Status.NOT_FOUND)])
+                return build_pc4_frame(0, cmd, body)
+            if len(raw) >= 33 and raw[11] == int(PC4ProgramSection.WRITE_COMMIT) and persist_writes:
+                persisted[oid] = raw[12:32].decode("ascii", errors="ignore").rstrip("\x00 ")
+        return None
+
+    transport.add_responder(_responder)
+    adapter = PC4Adapter(transport)
+
+    # 1. Exponential + binary empty-slot search finds 4259 in far fewer than 164 probes!
+    transport.clear_history()
+    slot = adapter.find_first_empty_user_slot("program")
+    assert slot == 4259
+    assert len(transport.sent_messages) < 25
+
+    # 2. save_program_to_user_slot auto-detects active channel 8, commits, verifies, and selects
+    saved_slot, verified_name, eff_ch = adapter.save_program_to_user_slot(None, "A LOBA FM EP", settle_s=0.0)
+    assert saved_slot == 4259
+    assert verified_name == "A LOBA FM EP"
+    assert eff_ch == 8
+
+    # 3. verify_saved_object raises SysExError when synth fails to persist (0x24 NOT_FOUND)
+    persist_writes = False
+    with pytest.raises(SysExError, match="Save verification failed"):
+        adapter.save_program_to_user_slot(4260, "LOST PATCH", settle_s=0.0)
+
+
+def test_find_next_semantics_on_empty_slots_when_higher_slot_exists() -> None:
+    """PC4 OS 4.46 Dump_Request returns the next existing object_id > req when req is empty."""
+    from kurzweil_control.midi.transport import MockMidiTransport
+    from kurzweil_control.protocol.bitstream import build_pc4_frame
+    from kurzweil_control.protocol.pc4_opcodes import (
+        PC4_SYSEX_PREFIX,
+        decode_u14_be,
+        encode_ascii_name,
+        encode_u14_be,
+    )
+
+    # 4096..4258 occupied, 4259..4899 EMPTY, 4900 occupied ("SCRATCH TEST")
+    persisted: dict[int, str] = {pid: f"User_{pid}" for pid in range(4096, 4259)}
+    persisted[4900] = "SCRATCH TEST"
+    sorted_ids = sorted(persisted)
+
+    transport = MockMidiTransport()
+
+    def _find_next_responder(raw: bytes) -> bytes | None:
+        if not raw.startswith(PC4_SYSEX_PREFIX) or len(raw) != 13:
+            return None
+        cmd = raw[5]
+        if cmd != int(PC4SectionCommand.PROGRAM):
+            return None
+        req_id = decode_u14_be(raw[6], raw[7])
+        nxt = next((i for i in sorted_ids if i >= req_id), None)
+        if nxt is None:
+            hi, lo = encode_u14_be(127)
+            body = bytes([hi, lo, raw[8], raw[9], raw[10], int(PC4Status.NOT_FOUND)])
+        else:
+            hi, lo = encode_u14_be(nxt)
+            body = bytes([hi, lo, raw[8], raw[9], raw[10], int(PC4Status.OK)]) + encode_ascii_name(persisted[nxt])
+        return build_pc4_frame(0, cmd, body)
+
+    transport.add_responder(_find_next_responder)
+    adapter = PC4Adapter(transport)
+
+    # Probing empty 4259 returns FindNext 4900 -> MUST be recognized as empty!
+    assert adapter.is_slot_empty("program", 4259) is True
+    assert adapter.is_slot_empty("program", 4900) is False
+    with pytest.raises(KeyError, match="4259"):
+        adapter.read_program(4259, include_summary=False)
+
+    # find_first_empty_user_slot finds 4259 cleanly even though 4900 exists!
+    assert adapter.find_first_empty_user_slot("program") == 4259
+
+    # list_objects skips empty gap 4259..4899 in a single jump!
+    transport.clear_history()
+    found = adapter.list_objects("program", user_only=True, id_start=4257, id_end=4905, max_scan=700)
+    assert [o.object_id for o in found] == [4257, 4258, 4900]
+    assert len(transport.sent_messages) <= 10
+
+
 # ---------------------------------------------------------------------------
 # Opt-in Live Hardware Integration Tests (Strictly Read-Only!)
 # ---------------------------------------------------------------------------

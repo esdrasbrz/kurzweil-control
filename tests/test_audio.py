@@ -627,3 +627,68 @@ def test_coreaudio_metadata_canonical_paths_argtypes_bounds_and_cfrelease(
     assert len(released_ptrs) == 1
 
 
+def test_persistent_capture_session_reuses_single_stream() -> None:
+    """AudioCaptureEngine.session() opens PortAudio InputStream exactly once across N events."""
+    import threading
+    import time
+
+    sr = 48000
+    created_streams = 0
+    dev = AudioDeviceInfo(
+        index=0,
+        name="Studio 68c",
+        max_input_channels=6,
+        max_output_channels=6,
+        default_samplerate=float(sr),
+        input_channel_labels={3: "Mic/Line 3", 4: "Mic/Line 4"},
+    )
+
+    class _MockStream:
+        def __init__(self, **kwargs: Any) -> None:
+            nonlocal created_streams
+            created_streams += 1
+            self.cb = kwargs["callback"]
+            self.channels = kwargs["channels"]
+            self._stop = False
+            self._thread: Any = None
+
+        def __enter__(self) -> _MockStream:
+            def _pump() -> None:
+                rng = np.random.default_rng(11)
+                while not self._stop:
+                    block = rng.normal(0.0, 0.02, size=(256, self.channels)).astype(np.float32)
+                    self.cb(block, 256, None, None)
+                    time.sleep(0.004)
+
+            self._thread = threading.Thread(target=_pump, daemon=True)
+            self._thread.start()
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            self._stop = True
+            if self._thread is not None:
+                self._thread.join(timeout=1.0)
+
+    engine = AudioCaptureEngine(
+        device="Studio 68c",
+        input_channels=(3, 4),
+        sample_rate=sr,
+        device_info=dev,
+        stream_factory=_MockStream,
+    )
+
+    with engine.session(pre_roll_s=0.05) as cap_sess:
+        for _ in range(5):
+            cap = cap_sess.record_event(
+                lambda: None,
+                hold_s=0.04,
+                settle_s=0.01,
+                max_tail_s=0.05,
+                min_tail_s=0.02,
+            )
+            assert cap.num_channels == 2
+            assert cap.num_frames > 0
+
+    assert created_streams == 1
+
+

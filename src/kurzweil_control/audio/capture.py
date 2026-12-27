@@ -465,3 +465,208 @@ class AudioCaptureEngine:
             hold_s=hold_s,
             metadata=dict(metadata or {}),
         )
+
+    def session(
+        self,
+        *,
+        pre_roll_s: float = 0.15,
+        check_tcc: bool = True,
+    ) -> PersistentCaptureSession:
+        """Open a persistent CoreAudio InputStream for fast back-to-back MIDI captures."""
+        return PersistentCaptureSession(self, pre_roll_s=pre_roll_s, check_tcc=check_tcc)
+
+
+class PersistentCaptureSession:
+    """Context manager keeping one CoreAudio InputStream open across an entire cloning batch.
+
+    Eliminates per-trial PortAudio stream open/close latency and redundant 200 ms noise-floor
+    pre-rolls across audition, optimization, and verification sweeps.
+    """
+
+    def __init__(
+        self,
+        engine: AudioCaptureEngine,
+        *,
+        pre_roll_s: float = 0.15,
+        check_tcc: bool = True,
+    ) -> None:
+        if not math.isfinite(pre_roll_s) or pre_roll_s < 0 or pre_roll_s > MAX_CAPTURE_DURATION_S:
+            raise ValueError(f"pre_roll_s must be finite and in [0, {MAX_CAPTURE_DURATION_S}], got {pre_roll_s}")
+        self._engine = engine
+        self._pre_roll_s = float(pre_roll_s)
+        self._check_tcc = bool(check_tcc)
+
+        self._dev: AudioDeviceInfo | None = None
+        self._sr: int = 0
+        self._channels: tuple[int, ...] = ()
+        self._stream: Any = None
+        self._lock = threading.Lock()
+        self._recording = False
+        self._chunks: list[np.ndarray] = []
+        self._total_frames = 0
+        self.noise_floor_dbfs: float = -70.0
+
+    def __enter__(self) -> PersistentCaptureSession:
+        dev, sr, channels = self._engine.resolve()
+        self._dev = dev
+        self._sr = sr
+        self._channels = channels
+        max_ch = max(channels)
+        zero_idx = [c - 1 for c in channels]
+
+        def _callback(indata: np.ndarray, frames: int, time_info: Any, status: Any) -> None:
+            del frames, time_info, status
+            block = self._engine._slice_channels(indata, zero_idx)
+            with self._lock:
+                if self._recording:
+                    self._chunks.append(block)
+                    self._total_frames += block.shape[0]
+
+        self._stream = self._engine._stream_factory(
+            device=dev.index,
+            channels=max_ch,
+            samplerate=sr,
+            dtype="float32",
+            blocksize=self._engine.blocksize,
+            callback=_callback,
+        )
+        self._stream.__enter__()
+
+        # Measure ambient noise floor once at session startup
+        if self._pre_roll_s > 0:
+            with self._lock:
+                self._chunks = []
+                self._total_frames = 0
+                self._recording = True
+            time.sleep(self._pre_roll_s)
+            with self._lock:
+                self._recording = False
+                pre_chunks = list(self._chunks)
+                self._chunks = []
+                self._total_frames = 0
+            if pre_chunks:
+                pre_audio = np.concatenate(pre_chunks, axis=0)
+                if self._check_tcc:
+                    check_tcc_all_zero(pre_audio, dev.name)
+                pre_rms = float(np.sqrt(np.mean(pre_audio.astype(np.float64) ** 2)))
+                self.noise_floor_dbfs = round(_dbfs(pre_rms), 2)
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        with self._lock:
+            self._recording = False
+            self._chunks = []
+            self._total_frames = 0
+        if self._stream is not None:
+            self._stream.__exit__(exc_type, exc, tb)
+            self._stream = None
+
+    def record_event(
+        self,
+        midi_trigger_fn: Callable[[], None],
+        hold_s: float,
+        *,
+        settle_s: float = 0.03,
+        max_tail_s: float = 1.5,
+        tail_threshold_db: float = 8.0,
+        silence_hold_s: float = 0.12,
+        min_tail_s: float = 0.2,
+        max_duration_s: float = MAX_CAPTURE_DURATION_S,
+        check_tcc: bool | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> CapturedAudio:
+        """Capture one MIDI-triggered event on the already-open stream with fast adaptive tail stop."""
+        if self._stream is None or self._dev is None:
+            raise AudioCaptureError("PersistentCaptureSession is not active (use as context manager).")
+        if not math.isfinite(hold_s) or hold_s < 0 or hold_s > max_duration_s:
+            raise ValueError(f"hold_s must be finite and in [0, {max_duration_s}], got {hold_s}")
+        if not math.isfinite(settle_s) or settle_s < 0 or settle_s > max_duration_s:
+            raise ValueError(f"settle_s must be finite and in [0, {max_duration_s}], got {settle_s}")
+        if not math.isfinite(max_tail_s) or max_tail_s < 0 or max_tail_s > max_duration_s:
+            raise ValueError(f"max_tail_s must be finite and in [0, {max_duration_s}], got {max_tail_s}")
+
+        sr = self._sr
+        dev = self._dev
+        window_frames = max(1, int(0.12 * sr))
+        poll_interval_s = 0.025
+        stop_thresh_db = max(self.noise_floor_dbfs + tail_threshold_db, -62.0)
+
+        with self._lock:
+            self._chunks = []
+            self._total_frames = 0
+            self._recording = True
+
+        try:
+            if settle_s > 0:
+                time.sleep(settle_s)
+            with self._lock:
+                pre_frames = self._total_frames
+
+            t_trigger = time.monotonic()
+            midi_trigger_fn()
+            elapsed = time.monotonic() - t_trigger
+            if elapsed < hold_s:
+                time.sleep(hold_s - elapsed)
+
+            tail_start = time.monotonic()
+            quiet_elapsed = 0.0
+            while True:
+                tail_elapsed = time.monotonic() - tail_start
+                if tail_elapsed >= max_tail_s:
+                    break
+                time.sleep(min(poll_interval_s, max(0.0, max_tail_s - tail_elapsed)))
+                tail_elapsed = time.monotonic() - tail_start
+                if tail_elapsed < min_tail_s:
+                    continue
+
+                with self._lock:
+                    if not self._chunks:
+                        continue
+                    collected = 0
+                    recent_parts: list[np.ndarray] = []
+                    for part in reversed(self._chunks):
+                        recent_parts.append(part)
+                        collected += part.shape[0]
+                        if collected >= window_frames:
+                            break
+                    recent = np.concatenate(list(reversed(recent_parts)), axis=0)[-window_frames:]
+
+                recent_rms_db = _dbfs(float(np.sqrt(np.mean(recent**2))))
+                if recent_rms_db <= stop_thresh_db:
+                    quiet_elapsed += poll_interval_s
+                    if quiet_elapsed >= silence_hold_s:
+                        break
+                else:
+                    quiet_elapsed = 0.0
+        finally:
+            with self._lock:
+                self._recording = False
+                captured_chunks = list(self._chunks)
+                self._chunks = []
+                self._total_frames = 0
+
+        if not captured_chunks:
+            raise AudioCaptureError(f"No audio frames captured from {dev.name!r}.")
+        audio = np.concatenate(captured_chunks, axis=0)
+
+        eff_tcc = self._check_tcc if check_tcc is None else bool(check_tcc)
+        if eff_tcc:
+            check_tcc_all_zero(audio, dev.name)
+
+        stats = compute_level_stats(audio, pre_roll_frames=pre_frames)
+        return CapturedAudio(
+            samples=audio,
+            sample_rate=sr,
+            device_name=dev.name,
+            input_channels=self._channels,
+            noise_floor_dbfs=stats["noise_floor_dbfs"],
+            peak_dbfs=stats["peak_dbfs"],
+            rms_dbfs=stats["rms_dbfs"],
+            snr_db=stats["snr_db"],
+            clipping=stats["clipping"],
+            low_snr=stats["low_snr"],
+            warnings=stats["warnings"],
+            midi_trigger_offset_s=float(pre_frames / sr),
+            hold_s=hold_s,
+            metadata=dict(metadata or {}),
+        )

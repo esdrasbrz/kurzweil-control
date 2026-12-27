@@ -49,24 +49,19 @@ Every operation MUST uphold these invariants (enforced by `SafetyGuard`):
   - `kurzweil_play_and_record(notes=["C4", "E4", "G4", "B4"], velocity=90, duration_s=1.5, audio_device="Studio 68c", input_channels="3,4", output_wav="captures/audition.wav")`
   - Inspect the returned `peak_dbfs`, `snr_db`, `clipping`, and `warnings`, then listen directly to `audio_path` via `read_file`.
 - **Save Only When Ready:**
-  - `kurzweil_scratch_save_as("program", "MY PATCH")` (auto-allocates empty slot in `4900–4999`) or pass an explicit empty User slot `>= 4096`.
-  - Clean up temporary scratch tests with `kurzweil_scratch_delete("program", slot)`.
+  - `kurzweil_scratch_save_as("program", "MY PATCH", first_empty_user=True)` (or CLI `uv run kurzweil scratch save-as program "MY PATCH" --first-empty-user`) automatically detects the PC4's active channel, finds the first empty User slot in `O(log N)` probes, commits via verified `cmd=0x02, flag=0x11` (`commit_edit_buffer_program`), verifies Flash persistence via readback, and selects the new Program directly on the PC4 front-panel screen.
+  - Leave `first_empty_user=False` (default) for temporary scratch tests in `4900–4999`, and clean up scratch slots when finished.
 
-### C. Closed-Loop Song Tone Cloning (4-Phase HIL Workflow)
-1. **Stage 0 — Target Isolation & Timbre Profiling:**
-   - Call `kurzweil_clone_start(audio_file="song.mp3", start="0:32", end="0:42", instrument="synth", separate_backend="auto", audio_device="Studio 68c", input_channels="3,4")` (use `separate_backend="none"` for already-isolated samples).
-   - Inspect the returned `target_profile` (predicted PC4 engine: `vast_va` / `fm_6op` / `rompler_keymap` / `kb3_organ`, ADSR, filter slope/poles, centroid, stereo width, reverb RT60) and extracted `stimulus`.
-2. **Phase A — Fast Factory Audition (Optional):**
-   - Run `uv run kurzweil clone audition --session <dir> --programs 1,43,128` to find the closest starting Program.
-3. **Phase B — Coarse Multimodal AI-Guided Refinement:**
-   - Call `kurzweil_clone_iterate(session_dir=..., params={"cutoff": 72, "resonance": 45, "attack": 20, "reverb_mix": 35})`.
-   - **Listen and look directly** using `read_file` on:
-     - `ab_wav` (`iter_NNN_ab.wav`: `[Target] -> 300ms silence -> [PC4]`)
-     - `compare_png` (`iter_NNN_compare.png`: 4-panel spectrograms, signed diff, ADSR & centroid overlay)
-     - `metrics_json` (`iter_NNN_metrics.json`: MR-STFT, Log-Mel, MFCC, feature deltas, synthesis advice)
-   - Adjust parameters in acoustic dependency order: **Engine/Source/FM -> ADSR -> Filter/EQ -> LFO/Chorus/Reverb**.
-4. **Phase C — Automated Fine Optimization:**
-   - Call `kurzweil_clone_optimize(session_dir=..., param_specs=[{"name": "cutoff", "min_val": 20, "max_val": 115, "initial": 72, "integer": True}, ...], method="powell", max_trials=20)`.
-   - Inspect the winning `ab_wav` and `compare_png` via `read_file`.
-5. **Phase D — Multi-Register & Multi-Velocity Verification:**
-   - Run `uv run kurzweil clone verify --session <dir> --notes C3,C4,C5 --velocities 55,110` to confirm keytracking and velocity response before asking the user which empty User slot to save into.
+### C. Fast Closed-Loop Song Tone Cloning (Preferred One-Shot Workflow)
+> **Speed & Convergence Best Practices:**
+> - **Use a single agent** (avoid `/swarm` for live single-PC4 cloning — the keyboard is a single physical resource and multi-agent turns add 10–30× latency).
+> - **Persist config once** (`uv run kurzweil config set --midi-port PC4 --audio-device "Studio 68c" --input-channels 3,4`) so hardware discovery isn't repeated.
+> - **Prefer `kurzweil clone auto` / `kurzweil_clone_auto`** to run Stage 0 → Phase A → Phase C → Phase D inside **one persistent process** with a single open CoreAudio stream, cached `<80 ms` fast loss, dead-knob pruning, early stopping, and built-in parametric DX7 6-op FM EP optimization — then do **at most 1–2 targeted multimodal `read_file` A/B checks** on the winning `ab_wav` + `compare_png`.
+
+1. **One-Shot Fast Pipeline (`clone auto`):**
+   - CLI: `uv run kurzweil clone auto "stem.mp3" --start 0:10 --end 0:20 --separate none --instrument ep --programs 4166,4189,4192 --include-dx7-ep --trials 15 --save-name "MY FM EP"`
+   - MCP: `kurzweil_clone_auto(audio_file="stem.mp3", start="0:10", end="0:20", instrument="ep", separate_backend="none", programs=[4166, 4189, 4192], include_dx7_ep=True, max_trials=15, save_name="MY FM EP")`
+   - Automatically auto-slices the cleanest single chord/note event (`1.2–2.8 s`) so target & PC4 match in length and envelope, auditions candidate PC4 Programs + parametric DX7 6-op FM EP (`fm_tine_level`, `fm_tine_decay`, `fm_body_level`, `fm_body_decay`, `fm_detune`, `fm_release`), optimizes with `optuna` TPE / `adaptive_coordinate` + dead-knob pruning, runs fast multi-register verification, and (if `save_name` is set) commits, verifies readback, and selects the new Program on the PC4.
+2. **Optional Multimodal Polish (1–2 turns max):**
+   - Inspect ONLY the winning `ab_wav`, `compare_png`, and `metrics_json` via `read_file`.
+   - If fine polish is needed, call `kurzweil_clone_iterate(session_dir=..., params=...)` (active channel is auto-detected) and save with `kurzweil_scratch_save_as("program", "MY FM EP", first_empty_user=True)`.

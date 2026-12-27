@@ -24,7 +24,12 @@ from kurzweil_control.cloning.isolate import (
     midi_to_note_name,
     prepare_target,
 )
-from kurzweil_control.cloning.metrics import ComparisonReport, compare_audio
+from kurzweil_control.cloning.metrics import (
+    ComparisonReport,
+    PrecomputedTarget,
+    compute_fast_loss,
+    precompute_target,
+)
 from kurzweil_control.cloning.optimizer import (
     OptimizationResult,
     ParameterSpec,
@@ -106,6 +111,22 @@ class VerificationSweepResult(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+class AutoCloneResult(BaseModel):
+    """End-to-end outcome of a unified one-shot closed-loop cloning run."""
+
+    session_dir: str
+    audition: FactoryAuditionResult | None = None
+    optimization: OptimizationResult | None = None
+    verification: VerificationSweepResult | None = None
+    best_program_id: int | None = None
+    best_source: Literal["program", "dx7_fm_ep"] = "program"
+    best_params: dict[str, Any] = Field(default_factory=dict)
+    best_similarity_score: float = 0.0
+    best_loss: float = 0.0
+    best_artifacts: IterationArtifacts | None = None
+    elapsed_s: float = 0.0
+
+
 class CloningSession:
     """Disk-backed state manager for closed-loop Kurzweil PC4 tone cloning."""
 
@@ -120,6 +141,7 @@ class CloningSession:
         self.target_profile: TimbreProfile
         self.history: list[IterationRecord] = []
         self._target_audio: np.ndarray | None = None
+        self._precomputed_target: PrecomputedTarget | None = None
 
         if self.config_path.exists():
             self._load()
@@ -139,6 +161,9 @@ class CloningSession:
         input_channels: tuple[int, ...] = (3, 4),
         scratch_slot: int | None = None,
         notes: str = "",
+        auto_slice_event: bool = True,
+        max_probe_s: float = 1.8,
+        max_event_s: float = 2.8,
     ) -> CloningSession:
         """Create and initialize a new cloning session from a song file or clean audio sample."""
         root = Path(session_dir)
@@ -153,6 +178,9 @@ class CloningSession:
             separate_backend=separate_backend,
             target_instrument=target_instrument,
             target_sr=sample_rate,
+            auto_slice_event=auto_slice_event,
+            max_probe_s=max_probe_s,
+            max_event_s=max_event_s,
         )
         target_audio, sr = load_audio(iso.isolated_wav_path, target_sr=sample_rate)
         target_profile = extract_timbre_profile(target_audio, sr, hold_s=iso.stimulus.duration_s)
@@ -179,6 +207,7 @@ class CloningSession:
         session.target_profile = target_profile
         session.history = []
         session._target_audio = target_audio
+        session._precomputed_target = None
         session._save()
         return session
 
@@ -225,6 +254,7 @@ class CloningSession:
         session.target_profile = profile
         session.history = []
         session._target_audio = stereo
+        session._precomputed_target = None
         session._save()
         return session
 
@@ -316,6 +346,18 @@ class CloningSession:
         return self._target_audio
 
     @property
+    def precomputed_target(self) -> PrecomputedTarget:
+        """Lazily cached target STFTs, Log-Mel, MFCC, and TimbreProfile for fast trial scoring."""
+        if self._precomputed_target is None:
+            self._precomputed_target = precompute_target(
+                self.target_audio,
+                self.config.sample_rate,
+                hold_s=self.config.stimulus.duration_s,
+                include_full_profile=True,
+            )
+        return self._precomputed_target
+
+    @property
     def next_iteration_number(self) -> int:
         return (self.history[-1].iteration + 1) if self.history else 1
 
@@ -357,6 +399,7 @@ class CloningSession:
             sr,
             self.iterations_dir,
             iter_num,
+            precomputed_target=self.precomputed_target,
             hold_s=self.config.stimulus.duration_s,
             max_lag_ms=max_lag_ms,
         )
@@ -380,28 +423,78 @@ class CloningSession:
         self,
         candidates: Sequence[tuple[int, str]],
         select_and_record_fn: Callable[[int, MidiProbeStimulus], np.ndarray],
+        *,
+        generate_all_artifacts: bool = False,
     ) -> FactoryAuditionResult:
-        """Batch-audition candidate factory PC4 Programs and rank them by objective similarity."""
+        """Batch-audition candidate PC4 Programs and rank them by objective similarity.
+
+        When `generate_all_artifacts=False` (default, ~10x faster), scores all candidates using
+        `compute_fast_loss()` (<80 ms each) and generates full PNG/A-B WAV artifacts only for the
+        winning #1 candidate.
+        """
         results: list[FactoryAuditionCandidate] = []
+        best_audio: np.ndarray | None = None
+        best_meta: tuple[int, str] | None = None
+        best_sim = -1.0
+
         for prog_id, prog_name in candidates:
             audio = select_and_record_fn(prog_id, self.config.stimulus)
-            rec, _ = self.evaluate_candidate(
-                audio,
-                self.config.sample_rate,
-                params={"program_id": prog_id, "program_name": prog_name},
-                phase="audition",
-                label=f"factory_{prog_id}_{prog_name}",
-            )
-            results.append(
-                FactoryAuditionCandidate(
-                    program_id=prog_id,
-                    name=prog_name,
-                    similarity_score=rec.similarity_score,
-                    composite_loss=rec.composite_loss,
-                    iteration=rec.iteration,
-                    pc4_wav=rec.artifacts.pc4_wav,
+            if generate_all_artifacts:
+                rec, _ = self.evaluate_candidate(
+                    audio,
+                    self.config.sample_rate,
+                    params={"program_id": prog_id, "program_name": prog_name},
+                    phase="audition",
+                    label=f"factory_{prog_id}_{prog_name}",
                 )
+                results.append(
+                    FactoryAuditionCandidate(
+                        program_id=prog_id,
+                        name=prog_name,
+                        similarity_score=rec.similarity_score,
+                        composite_loss=rec.composite_loss,
+                        iteration=rec.iteration,
+                        pc4_wav=rec.artifacts.pc4_wav,
+                    )
+                )
+            else:
+                loss, sim, _ = compute_fast_loss(
+                    self.precomputed_target,
+                    audio,
+                    self.config.sample_rate,
+                )
+                if sim > best_sim:
+                    best_sim = sim
+                    best_audio = audio
+                    best_meta = (prog_id, prog_name)
+                results.append(
+                    FactoryAuditionCandidate(
+                        program_id=prog_id,
+                        name=prog_name,
+                        similarity_score=sim,
+                        composite_loss=loss,
+                        iteration=0,
+                        pc4_wav="",
+                    )
+                )
+
+        if not generate_all_artifacts and best_audio is not None and best_meta is not None:
+            win_id, win_name = best_meta
+            rec, _ = self.evaluate_candidate(
+                best_audio,
+                self.config.sample_rate,
+                params={"program_id": win_id, "program_name": win_name},
+                phase="audition",
+                label=f"factory_{win_id}_{win_name}",
             )
+            for item in results:
+                if item.program_id == win_id:
+                    item.iteration = rec.iteration
+                    item.pc4_wav = rec.artifacts.pc4_wav
+                    item.similarity_score = rec.similarity_score
+                    item.composite_loss = rec.composite_loss
+                    break
+
         ranked = sorted(results, key=lambda c: c.similarity_score, reverse=True)
         return FactoryAuditionResult(
             ranked=ranked,
@@ -433,14 +526,19 @@ class CloningSession:
         param_specs: Sequence[ParameterSpec],
         apply_and_record_fn: Callable[[dict[str, float], MidiProbeStimulus], np.ndarray],
         *,
-        method: Literal["powell", "nelder_mead", "coordinate", "optuna"] = "powell",
-        max_trials: int = 25,
+        method: Literal["auto", "powell", "nelder_mead", "coordinate", "adaptive_coordinate", "optuna"] = "auto",
+        max_trials: int = 20,
         save_every_trial_artifacts: bool = False,
+        prune_dead_knobs: bool = True,
+        sensitivity_eps: float = 0.005,
+        patience: int = 6,
+        min_delta: float = 0.003,
     ) -> OptimizationResult:
         """Run automated derivative-free refinement over continuous knobs and archive the best result."""
         best_audio: list[np.ndarray] = []
         best_loss_ref = [float("inf")]
         best_params_ref: list[dict[str, float]] = [{}]
+        precomp = self.precomputed_target
 
         def _eval(pdict: dict[str, float]) -> tuple[float, float]:
             audio = apply_and_record_fn(pdict, self.config.stimulus)
@@ -455,15 +553,11 @@ class CloningSession:
                 loss = rep.losses.composite_loss
                 sim = rec.similarity_score
             else:
-                rep = compare_audio(
-                    self.target_audio,
+                loss, sim, _ = compute_fast_loss(
+                    precomp,
                     audio,
                     self.config.sample_rate,
-                    align=True,
-                    hold_s=self.config.stimulus.duration_s,
                 )
-                loss = rep.losses.composite_loss
-                sim = rep.similarity_score
 
             if loss < best_loss_ref[0]:
                 best_loss_ref[0] = loss
@@ -476,6 +570,10 @@ class CloningSession:
             _eval,
             method=method,
             max_trials=max_trials,
+            prune_dead_knobs=prune_dead_knobs,
+            sensitivity_eps=sensitivity_eps,
+            patience=patience,
+            min_delta=min_delta,
         )
 
         # Always save full multimodal artifacts for the winning optimized parameters
@@ -485,7 +583,7 @@ class CloningSession:
                 self.config.sample_rate,
                 params=best_params_ref[0],
                 phase="optimize",
-                label=f"opt_best_{method}",
+                label=f"opt_best_{opt_res.method}",
             )
 
         return opt_res

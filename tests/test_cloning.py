@@ -260,16 +260,17 @@ def test_cloning_session_full_four_phase_loop(tmp_path: Path) -> None:
     assert len(audition.ranked) == 2
 
     # Phase B: Single iteration + reload persistence + checkpoint lookup
+    # (Phase A default generate_all_artifacts=False only saves full artifacts for the winning #1 candidate -> iter 1)
     rec, _ = session.run_single_iteration(
         {"cutoff_hz": 1800.0},
         lambda p, _s: _synth_vast_saw_lpf(sr=sr, cutoff_start_hz=3200.0, cutoff_sustain_hz=p["cutoff_hz"], duration_s=0.6, release_start_s=0.4),
         label="manual_cutoff_bump",
     )
-    assert rec.iteration == 3
+    assert rec.iteration == 2
 
     reloaded = CloningSession(session_dir)
-    assert len(reloaded.history) == 3
-    assert reloaded.get_checkpoint(3).params["cutoff_hz"] == 1800.0
+    assert len(reloaded.history) == 2
+    assert reloaded.get_checkpoint(2).params["cutoff_hz"] == 1800.0
 
     # Phase C: Continuous Optimization starting far away (550 Hz) should move toward 2400 Hz
     specs = [ParameterSpec(name="cutoff_hz", min_val=400.0, max_val=4500.0, initial=550.0, step=450.0)]
@@ -515,5 +516,133 @@ def test_isolate_load_audio_and_separate_stems_subprocess_hardening(
     assert dm_kw["capture_output"] is True
     assert dm_kw["text"] is True
     assert dm_kw["timeout"] == 600
+
+
+# ---------------------------------------------------------------------------
+# Fast Closed-Loop Performance, Auto-Slicing, Pruning & DX7 FM EP Tests
+# ---------------------------------------------------------------------------
+
+
+def test_single_event_auto_segmentation_from_long_progression(tmp_path: Path) -> None:
+    """Long 8-second multi-chord progression is auto-sliced to one clean <=2.8s event."""
+    sr = 24000
+    notes = [261.63, 293.66, 329.63, 349.23]
+    chunks = [
+        _synth_vast_saw_lpf(sr=sr, f0=f, duration_s=2.0, release_start_s=1.2)
+        for f in notes
+    ]
+    progression = np.concatenate(chunks, axis=0)
+    src_wav = tmp_path / "prog_8s.wav"
+    sf.write(str(src_wav), progression, sr, subtype="FLOAT")
+
+    iso = prepare_target(
+        src_wav,
+        tmp_path / "target_out",
+        separate_backend="none",
+        target_sr=sr,
+        auto_slice_event=True,
+        max_probe_s=1.6,
+        max_event_s=2.8,
+    )
+    assert iso.duration_s <= 2.85
+    assert iso.event_window_s is not None
+    assert iso.full_excerpt_wav_path is not None and Path(iso.full_excerpt_wav_path).is_file()
+
+    sliced_audio, sliced_sr = sf.read(iso.isolated_wav_path, dtype="float32")
+    prof = extract_timbre_profile(sliced_audio, sliced_sr, hold_s=iso.stimulus.duration_s)
+    assert prof.adsr.attack_ms < 80.0
+    rep = compare_audio(sliced_audio, sliced_audio, sliced_sr, hold_s=iso.stimulus.duration_s)
+    assert rep.similarity_score > 90.0
+
+
+def test_fast_loss_matches_compare_audio_and_is_faster() -> None:
+    """PrecomputedTarget + compute_fast_loss matches compare_audio loss closely and skips pYIN/HPSS."""
+    import time
+
+    from kurzweil_control.cloning.metrics import compute_fast_loss, precompute_target
+
+    sr = 48000
+    target = _synth_vast_saw_lpf(sr=sr, cutoff_sustain_hz=2200.0, duration_s=1.4, release_start_s=0.9)
+    cand = _synth_vast_saw_lpf(sr=sr, cutoff_sustain_hz=1500.0, duration_s=1.4, release_start_s=0.9)
+
+    precomp = precompute_target(target, sr, hold_s=0.9)
+
+    t0 = time.perf_counter()
+    full_rep = compare_audio(target, cand, sr, align=True, hold_s=0.9)
+    full_dt = time.perf_counter() - t0
+
+    t0 = time.perf_counter()
+    fast_loss, fast_sim, _ = compute_fast_loss(precomp, cand, sr)
+    fast_dt = time.perf_counter() - t0
+
+    assert abs(fast_loss - full_rep.losses.composite_loss) < 0.05
+    assert abs(fast_sim - full_rep.similarity_score) < 3.0
+    assert fast_dt < full_dt
+
+
+def test_optimizer_prunes_dead_knobs_and_stops_early() -> None:
+    """Dead knobs (|delta_loss| < sensitivity_eps) are pruned and early stopping halts plateaus."""
+    from kurzweil_control.cloning.optimizer import optimize_continuous_params
+
+    specs = [
+        ParameterSpec(name="active_a", min_val=0.0, max_val=100.0, initial=20.0, integer=True),
+        ParameterSpec(name="dead_x", min_val=0.0, max_val=100.0, initial=50.0, integer=True),
+        ParameterSpec(name="active_b", min_val=0.0, max_val=100.0, initial=80.0, integer=True),
+        ParameterSpec(name="dead_y", min_val=0.0, max_val=100.0, initial=50.0, integer=True),
+    ]
+
+    def _obj(p: dict[str, float]) -> tuple[float, float]:
+        # Only active_a (target=70) and active_b (target=30) affect loss
+        loss = ((p["active_a"] - 70.0) / 50.0) ** 2 + ((p["active_b"] - 30.0) / 50.0) ** 2
+        sim = float(100.0 * np.exp(-0.85 * loss))
+        return loss, sim
+
+    res = optimize_continuous_params(
+        specs,
+        _obj,
+        method="adaptive_coordinate",
+        max_trials=30,
+        prune_dead_knobs=True,
+        sensitivity_eps=0.005,
+        patience=5,
+    )
+    assert "dead_x" in res.pruned_params
+    assert "dead_y" in res.pruned_params
+    assert "active_a" not in res.pruned_params
+    assert "active_b" not in res.pruned_params
+    assert res.best_loss < 0.08
+    assert res.num_trials <= 30
+
+
+def test_dx7_fm_ep_template_roundtrip_and_vced_checksum() -> None:
+    """Parametric DX7 6-op FM EP builder emits valid 163B VCED SysEx that round-trips cleanly."""
+    from kurzweil_control.cloning.fm_ep import build_fm_ep_vced
+    from kurzweil_control.protocol.dx7_fm import VCED_TOTAL_SIZE, decode_dx7_syx
+
+    syx = build_fm_ep_vced(
+        {
+            "fm_tine_level": 84,
+            "fm_tine_decay": 52,
+            "fm_body_level": 71,
+            "fm_detune": 3,
+            "fm_release": 58,
+        },
+        name="A LOBA EP",
+        channel=8,
+    )
+    assert len(syx) == VCED_TOTAL_SIZE
+    assert syx[0] == 0xF0 and syx[-1] == 0xF7
+    assert syx[2] == 8  # MIDI channel
+    voices = decode_dx7_syx(syx, verify_checksum=True)
+    assert len(voices) == 1
+    patch = voices[0]
+    assert patch.algorithm == 5
+    assert patch.name == "A LOBA EP"
+    assert patch.operator(6).output_level == 84
+    assert patch.operator(6).eg.rates[1] == 52
+    assert patch.operator(4).output_level == 71
+    assert patch.operator(3).detune == 10  # 7 + 3
+    assert patch.operator(5).detune == 4   # 7 - 3
+    assert patch.operator(1).eg.rates[3] == 58
 
 

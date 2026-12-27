@@ -71,6 +71,8 @@ class IsolationResult(BaseModel):
     stem_name: str
     all_stems: dict[str, str] = Field(default_factory=dict)
     stimulus: MidiProbeStimulus
+    full_excerpt_wav_path: str | None = None
+    event_window_s: tuple[float, float] | None = None
 
 
 def midi_to_note_name(midi_note: int) -> str:
@@ -346,12 +348,121 @@ def _detect_polyphonic_notes(mono: np.ndarray, sr: int, primary_midi: int) -> li
     return chord
 
 
+def select_cleanest_event_window(
+    audio: np.ndarray,
+    sr: int,
+    *,
+    min_hold_s: float = 0.6,
+    max_hold_s: float = 1.8,
+    max_total_s: float = 2.8,
+    pre_onset_s: float = 0.015,
+) -> tuple[float, float, float]:
+    """Find the cleanest single-chord or single-note event slice inside a longer audio excerpt.
+
+    Comparing a 10s multi-chord phrase against a 4s static MIDI probe corrupts MR-STFT, ADSR,
+    and RT60 metrics and slows capture by 3x. This scores candidate onset-bounded windows by
+    onset cleanliness, active energy, harmonic stability (low chroma variance), and usable hold
+    duration, returning `(start_s, end_s, suggested_hold_s)`.
+    """
+    mono = to_mono(audio)
+    total_s = float(mono.size / sr) if sr > 0 else 0.0
+    if mono.size == 0 or total_s <= 0.0 or float(np.max(np.abs(mono))) <= _EPS:
+        return 0.0, total_s, float(np.clip(total_s, min_hold_s, max_hold_s))
+
+    if total_s <= max_total_s:
+        onset = detect_onset(mono, sr)
+        t0 = max(0.0, onset.onset_time_s - pre_onset_s)
+        rem = max(0.05, total_s - t0)
+        hold_s = float(np.clip(rem * 0.72, min(min_hold_s, rem), min(max_hold_s, rem)))
+        return round(t0, 4), round(total_s, 4), round(hold_s, 3)
+
+    hop = 512
+    y = mono.astype(np.float32)
+    onset_env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop)
+    onset_frames = librosa.onset.onset_detect(
+        onset_envelope=onset_env,
+        sr=sr,
+        hop_length=hop,
+        backtrack=True,
+        wait=max(1, int(round(0.25 * sr / hop))),
+    )
+    onset_times = [float(f * hop / sr) for f in onset_frames]
+    first_onset = detect_onset(mono, sr).onset_time_s
+    if not onset_times or abs(onset_times[0] - first_onset) > 0.15:
+        onset_times = sorted(set([first_onset, *onset_times]))
+
+    rms_all = librosa.feature.rms(y=y, frame_length=1024, hop_length=hop)[0]
+    global_rms_peak = float(np.max(rms_all)) if rms_all.size else _EPS
+    chroma = librosa.feature.chroma_stft(y=y, sr=sr, n_fft=2048, hop_length=hop)
+
+    best_score = -1e9
+    best_window = (0.0, min(total_s, max_total_s), float(min(max_hold_s, total_s * 0.7)))
+
+    for idx, t0 in enumerate(onset_times):
+        if total_s - t0 < min_hold_s:
+            continue
+        # Find next distinct onset after min_hold_s (or cap at max_total_s)
+        next_t = min(total_s, t0 + max_total_s)
+        for nxt in onset_times[idx + 1 :]:
+            if nxt >= t0 + min_hold_s:
+                next_t = min(next_t, nxt)
+                break
+        dur = next_t - t0
+        if dur < min_hold_s:
+            continue
+
+        f0 = max(0, min(rms_all.size - 1, int(round(t0 * sr / hop))))
+        f1 = max(f0 + 2, min(rms_all.size, int(round(next_t * sr / hop))))
+        seg_rms = rms_all[f0:f1]
+        seg_peak = float(np.max(seg_rms)) if seg_rms.size else 0.0
+        if seg_peak < global_rms_peak * 0.18:
+            continue
+
+        # Pre-onset quietness -> clean attack transient without prior chord bleed
+        pre_lo = max(0, f0 - max(2, int(round(0.08 * sr / hop))))
+        pre_rms = float(np.mean(rms_all[pre_lo:f0])) if f0 > pre_lo else 0.0
+        attack_contrast = float(np.log1p(seg_peak / max(pre_rms, global_rms_peak * 0.02)))
+
+        # Harmonic stability (low frame-to-frame chroma variance = single steady chord/note)
+        c_slice = chroma[:, f0 : min(chroma.shape[1], f1)]
+        if c_slice.shape[1] >= 4:
+            c_norm = c_slice / (np.linalg.norm(c_slice, axis=0, keepdims=True) + _EPS)
+            chroma_var = float(np.mean(np.var(c_norm, axis=1)))
+        else:
+            chroma_var = 0.2
+        stability = 1.0 / (1.0 + 12.0 * chroma_var)
+
+        # Prefer prominent energy and a comfortable 1.1..2.4s event window
+        energy_score = seg_peak / max(global_rms_peak, _EPS)
+        dur_bonus = float(np.clip((dur - min_hold_s) / max(1.2, max_total_s - min_hold_s), 0.0, 1.0))
+
+        # Slight bonus for a clean tail decay toward the end of the slice
+        tail_ratio = float(np.mean(seg_rms[-max(1, seg_rms.size // 4) :]) / max(seg_peak, _EPS))
+        decay_bonus = float(np.clip(1.0 - tail_ratio, 0.0, 1.0))
+
+        score = (
+            1.4 * stability
+            + 1.1 * energy_score
+            + 0.7 * min(attack_contrast, 3.0) / 3.0
+            + 0.6 * dur_bonus
+            + 0.4 * decay_bonus
+        )
+        if score > best_score:
+            best_score = score
+            ev_start = max(0.0, t0 - pre_onset_s)
+            ev_end = min(total_s, next_t)
+            hold_est = float(np.clip((ev_end - t0) * 0.68, min_hold_s, min(max_hold_s, ev_end - t0)))
+            best_window = (round(ev_start, 4), round(ev_end, 4), round(hold_est, 3))
+
+    return best_window
+
+
 def extract_midi_stimulus(
     audio: np.ndarray,
     sr: int,
     *,
     min_note_s: float = 0.15,
-    max_segment_s: float = 4.0,
+    max_segment_s: float = 1.8,
 ) -> MidiProbeStimulus:
     """Analyze an isolated target clip to extract pitch(es), tuning offset, velocity, and hold duration."""
     mono = to_mono(audio)
@@ -452,8 +563,11 @@ def prepare_target(
     separate_backend: Literal["auto", "roformer", "htdemucs_6s", "none"] = "none",
     target_instrument: str = "synth",
     target_sr: int = 48000,
+    auto_slice_event: bool = True,
+    max_probe_s: float = 1.8,
+    max_event_s: float = 2.8,
 ) -> IsolationResult:
-    """Full Stage 0 pipeline: trim/decode source, optionally separate stems, extract MIDI probe stimulus."""
+    """Full Stage 0 pipeline: trim/decode source, optionally separate stems, auto-slice cleanest event, extract MIDI probe."""
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -469,10 +583,33 @@ def prepare_target(
     )
 
     isolated_audio, iso_sr = load_audio(selected_path, target_sr=target_sr)
+    full_excerpt_wav = out / "target_full_excerpt.wav"
+    sf.write(str(full_excerpt_wav), isolated_audio, iso_sr, subtype="FLOAT")
+
+    event_window: tuple[float, float] | None = None
+    suggested_hold_s: float | None = None
+    full_dur_s = float(isolated_audio.shape[0] / iso_sr) if iso_sr > 0 else 0.0
+    if auto_slice_event and full_dur_s > max_event_s:
+        ev_start, ev_end, suggested_hold_s = select_cleanest_event_window(
+            isolated_audio,
+            iso_sr,
+            max_hold_s=max_probe_s,
+            max_total_s=max_event_s,
+        )
+        i0 = max(0, int(round(ev_start * iso_sr)))
+        i1 = min(isolated_audio.shape[0], int(round(ev_end * iso_sr)))
+        if i1 > i0 + max(16, int(0.1 * iso_sr)):
+            isolated_audio = isolated_audio[i0:i1]
+            event_window = (ev_start, ev_end)
+
     isolated_wav = out / "target_isolated.wav"
     sf.write(str(isolated_wav), isolated_audio, iso_sr, subtype="FLOAT")
 
-    stimulus = extract_midi_stimulus(isolated_audio, iso_sr)
+    stimulus = extract_midi_stimulus(
+        isolated_audio,
+        iso_sr,
+        max_segment_s=min(max_probe_s, suggested_hold_s) if suggested_hold_s is not None else max_probe_s,
+    )
     return IsolationResult(
         source_path=str(Path(source_path).resolve()),
         isolated_wav_path=str(isolated_wav.resolve()),
@@ -482,4 +619,6 @@ def prepare_target(
         stem_name=selected_path.stem,
         all_stems={k: str(v.resolve()) for k, v in stems.items()},
         stimulus=stimulus,
+        full_excerpt_wav_path=str(full_excerpt_wav.resolve()),
+        event_window_s=event_window,
     )
