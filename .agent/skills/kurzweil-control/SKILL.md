@@ -41,6 +41,9 @@ Every operation MUST uphold these invariants (enforced by `SafetyGuard`):
   - `kurzweil_select_program(program_id, channel=0)` / `kurzweil_select_multi(multi_id)`
   - `kurzweil_read_object("program" | "multi" | "fx_chain", object_id)`
   - `kurzweil_list_objects("program", id_start=4096, id_end=4200, user_only=True)`
+- **Cached FX Chain Catalog (Avoid Full USB-MIDI Sweeps):**
+  - Search `data/pc4_fx_catalog.json` first (**2,727** PC4 OS 4.46 FX Chains: 2,719 Factory + 8 User, with `tags`, `mod_header_hex`, and `virtual_params` CC/label pairs for 394 piano/compressor/dynamics chains) instead of scanning IDs `1..4095` over SysEx.
+  - Only call `read_fx_chain` / `list_objects("fx_chain", ...)` when inspecting full box bytes of a specific chain ID or refreshing newly saved User FX Chains (`4096+`).
 - **Live Volatile Editing:**
   - `kurzweil_edit_param(param_path="space.sub.page.param", value=..., channel=0)` (CC 110–119 NRPN/KSA)
   - `kurzweil_send_cc(cc=74, value=96, channel=0)` (real-time timbre/FX controllers)
