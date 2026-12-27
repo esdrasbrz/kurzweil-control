@@ -139,6 +139,16 @@ class FakePC4Hardware:
         if cmd == int(PC4ControlCommand.GET_CHANNEL):
             return build_pc4_frame(dev_id, cmd, bytes([0, 0, 0, 0, 0, self.active_channel]))
 
+        # Dump_Send (commit_edit_buffer_program: cmd=0x02, flag=0x11, 20-byte ASCII name)
+        if len(raw) > 13 and cmd == int(PC4SectionCommand.PROGRAM):
+            obj_id = decode_u14_be(raw[6], raw[7])
+            flag = raw[11]
+            if flag == int(PC4ProgramSection.WRITE_COMMIT):
+                name_bytes = raw[12:32] if len(raw) >= 33 else b"SAVED"
+                pname = name_bytes.decode("ascii", errors="ignore").rstrip("\x00 ")
+                self.programs[obj_id] = (pname or "SAVED", b"\xCC" * 32)
+            return None
+
         # Dump_Request (13-byte frames)
         if len(raw) == 13 and cmd in (
             int(PC4SectionCommand.MASTER),
@@ -397,7 +407,8 @@ def isolated_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, A
         ["protocol", "--help"],
     ],
 )
-def test_cli_help_commands(args: list[str]) -> None:
+def test_cli_help_commands(args: list[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("KURZWEIL_CONFIG", str(tmp_path / "config.toml"))
     result = runner.invoke(cli_mod.app, args)
     assert result.exit_code == 0, result.output
 
@@ -654,13 +665,15 @@ def test_cli_safety_refuses_factory_and_occupied_user_slots(isolated_env: dict[s
     assert r_del_occ.exit_code != 0
     assert hw.object_manager_frames() == []
 
-    # 5. Auto-allocate verified-empty scratch slot in 4900..4999
+    # 5. Auto-allocate verified-empty scratch slot in 4900..4999 (commits via cmd=0x02 flag=0x11)
     hw.transport.clear_history()
     r_auto = runner.invoke(cli_mod.app, ["scratch", "save-as", "program", "SCRATCH_OK", "--json"])
     assert r_auto.exit_code == 0, r_auto.output
     saved = json.loads(r_auto.stdout)
     assert saved["slot"] == 4900
-    assert len(hw.object_manager_frames()) == 1
+    assert saved["verified"] is True
+    assert saved["selected"] is True
+    assert hw.programs[4900][0] == "SCRATCH_OK"
 
     # 6. Explicit --allow-overwrite-id matching occupied User slot 4121 succeeds
     hw.transport.clear_history()
@@ -669,7 +682,7 @@ def test_cli_safety_refuses_factory_and_occupied_user_slots(isolated_env: dict[s
         ["scratch", "save-as", "program", "OVERRIDE", "--slot", "4121", "--allow-overwrite-id", "4121", "--json"],
     )
     assert r_allow.exit_code == 0, r_allow.output
-    assert len(hw.object_manager_frames()) == 1
+    assert hw.programs[4121][0] == "OVERRIDE"
 
 
 # ---------------------------------------------------------------------------
@@ -806,6 +819,7 @@ EXPECTED_MCP_TOOLS = {
     "kurzweil_clone_iterate",
     "kurzweil_clone_compare",
     "kurzweil_clone_optimize",
+    "kurzweil_clone_auto",
 }
 
 
@@ -879,13 +893,16 @@ def test_mcp_safety_refusals_and_scratch_slots(isolated_env: dict[str, Any]) -> 
         mcp_mod.kurzweil_scratch_delete("program", 4151)
     assert hw.object_manager_frames() == []
 
-    # Auto-allocation in scratch range 4900..4999 works
+    # Auto-allocation in scratch range 4900..4999 works (and commits + verifies + selects)
     saved = mcp_mod.kurzweil_scratch_save_as("program", "AI_TMP")
     assert saved["slot"] == 4900
     assert saved["saved"] is True
+    assert saved["verified"] is True
+    assert saved["selected"] is True
+    assert 4900 in hw.programs
 
-    # Delete verified-empty / scratch slot works
-    deleted = mcp_mod.kurzweil_scratch_delete("program", 4900)
+    # Delete verified-empty / scratch slot works (allow_overwrite_id required since 4900 now exists)
+    deleted = mcp_mod.kurzweil_scratch_delete("program", 4900, allow_overwrite_id=4900)
     assert deleted["deleted"] is True
 
 
@@ -946,6 +963,55 @@ def test_mcp_play_and_record_and_cloning_tools(isolated_env: dict[str, Any]) -> 
     assert Path(optimized["ab_wav"]).is_file()
     assert Path(optimized["compare_png"]).is_file()
     assert Path(optimized["metrics_json"]).is_file()
+
+    # One-shot clone auto (with DX7 FM EP template + verified Flash save to first empty User slot)
+    auto_dir = tmp / "mcp_auto_session"
+    auto_res = mcp_mod.kurzweil_clone_auto(
+        str(target_wav),
+        session_dir=str(auto_dir),
+        instrument="ep",
+        programs=[1, 43],
+        include_dx7_ep=True,
+        method="adaptive_coordinate",
+        max_trials=4,
+        verify=True,
+        save_name="AUTO FM EP",
+        audio_device="Studio 68c",
+        input_channels=[3, 4],
+    )
+    assert auto_res["best_source"] in ("program", "dx7_fm_ep")
+    assert auto_res["saved_program"] is not None
+    assert auto_res["saved_program"]["slot"] == 4096
+    assert auto_res["saved_program"]["verified"] is True
+    assert auto_res["saved_program"]["selected"] is True
+    assert 4096 in isolated_env["hw"].programs
+    assert Path(auto_res["ab_wav"]).is_file()
+
+    # CLI clone auto smoke test
+    cli_auto_dir = tmp / "cli_auto_session"
+    r_auto = runner.invoke(
+        cli_mod.app,
+        [
+            "clone",
+            "auto",
+            str(target_wav),
+            "--session-dir",
+            str(cli_auto_dir),
+            "--programs",
+            "1,43",
+            "--trials",
+            "3",
+            "--no-verify",
+            "--save-name",
+            "CLI AUTO EP",
+            "--json",
+        ],
+    )
+    assert r_auto.exit_code == 0, r_auto.output
+    cli_payload = json.loads(r_auto.output)
+    assert cli_payload["saved_program"]["slot"] == 4097
+    assert cli_payload["saved_program"]["verified"] is True
+    assert 4097 in isolated_env["hw"].programs
 
 
 # ---------------------------------------------------------------------------

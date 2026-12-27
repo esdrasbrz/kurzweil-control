@@ -7,7 +7,15 @@ from kurzweil_control.cloning.features import (
     SpectralFilterFeatures,
     StereoFXFeatures,
     TimbreProfile,
+    extract_stereo_and_fx_fast,
     extract_timbre_profile,
+)
+from kurzweil_control.cloning.fm_ep import (
+    FM_EP_DEFAULTS,
+    FM_EP_PARAM_SPECS,
+    build_fm_ep_patch,
+    build_fm_ep_vced,
+    is_fm_ep_param,
 )
 from kurzweil_control.cloning.isolate import (
     CloningDependencyError,
@@ -19,9 +27,11 @@ from kurzweil_control.cloning.isolate import (
     prepare_target,
     record_from_blackhole,
     resample_audio,
+    select_cleanest_event_window,
     separate_stems,
 )
 from kurzweil_control.cloning.loop import (
+    AutoCloneResult,
     CloningSession,
     FactoryAuditionCandidate,
     FactoryAuditionResult,
@@ -33,8 +43,11 @@ from kurzweil_control.cloning.loop import (
 from kurzweil_control.cloning.metrics import (
     ComparisonReport,
     LossBreakdown,
+    PrecomputedTarget,
     compare_audio,
+    compute_fast_loss,
     compute_mr_stft_loss,
+    precompute_target,
 )
 from kurzweil_control.cloning.optimizer import (
     OptimizationResult,
@@ -51,10 +64,13 @@ from kurzweil_control.cloning.visualize import (
 
 __all__ = [
     "AmplitudeADSRFeatures",
+    "AutoCloneResult",
     "CloningDependencyError",
     "CloningSession",
     "ComparisonReport",
     "EngineArchetypeFeatures",
+    "FM_EP_DEFAULTS",
+    "FM_EP_PARAM_SPECS",
     "FactoryAuditionCandidate",
     "FactoryAuditionResult",
     "IsolationResult",
@@ -66,24 +82,32 @@ __all__ = [
     "OptimizationTrial",
     "ParameterSpec",
     "PitchModFeatures",
+    "PrecomputedTarget",
     "SessionConfig",
     "SpectralFilterFeatures",
     "StereoFXFeatures",
     "TimbreProfile",
     "VerificationCell",
     "VerificationSweepResult",
+    "build_fm_ep_patch",
+    "build_fm_ep_vced",
     "compare_audio",
+    "compute_fast_loss",
     "compute_mr_stft_loss",
     "extract_midi_stimulus",
+    "extract_stereo_and_fx_fast",
     "extract_timbre_profile",
     "generate_iteration_artifacts",
+    "is_fm_ep_param",
     "load_audio",
     "midi_to_note_name",
+    "precompute_target",
     "optimize_continuous_params",
     "prepare_target",
     "record_from_blackhole",
     "render_comparison_plot",
     "resample_audio",
+    "select_cleanest_event_window",
     "separate_stems",
     "write_ab_wav",
 ]

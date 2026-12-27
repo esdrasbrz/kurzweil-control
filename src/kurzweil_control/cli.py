@@ -19,7 +19,11 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from kurzweil_control.audio.capture import AudioCaptureEngine, CapturedAudio
+from kurzweil_control.audio.capture import (
+    AudioCaptureEngine,
+    CapturedAudio,
+    PersistentCaptureSession,
+)
 from kurzweil_control.audio.devices import (
     AudioDeviceInfo,
     InputProbeResult,
@@ -27,8 +31,13 @@ from kurzweil_control.audio.devices import (
     parse_input_channels,
     probe_inputs,
 )
+from kurzweil_control.cloning.fm_ep import (
+    FM_EP_PARAM_SPECS,
+    build_fm_ep_vced,
+    is_fm_ep_param,
+)
 from kurzweil_control.cloning.isolate import MidiProbeStimulus, load_audio
-from kurzweil_control.cloning.loop import CloningSession
+from kurzweil_control.cloning.loop import AutoCloneResult, CloningSession
 from kurzweil_control.cloning.optimizer import ParameterSpec
 from kurzweil_control.config import (
     AppConfig,
@@ -268,13 +277,17 @@ def apply_param_to_adapter(
     channel: int = 0,
     layer: int = 1,
 ) -> None:
-    """Apply a parameter update (friendly knob name, 'cc:<num>', 'program_id', or NRPN path)."""
+    """Apply a parameter update (friendly knob name, 'cc:<num>', 'program_id', 'fm_*', or NRPN path)."""
     clean = key.strip()
     lower = clean.lower()
     int_val = int(round(float(value)))
 
     if lower == "program_id":
-        adapter.select_program(int_val, channel=channel)
+        adapter.select_program(int_val, channel=channel, use_native_sysex=True)
+        return
+    if is_fm_ep_param(lower):
+        vced = build_fm_ep_vced({lower: float(value)}, channel=channel)
+        adapter.send_dx7_sysex(vced)
         return
     if lower.startswith("cc:"):
         cc_num = int(lower.split(":", 1)[1], 0)
@@ -285,6 +298,45 @@ def apply_param_to_adapter(
         return
     resolved = normalize_edit_path(clean, layer=layer)
     adapter.set_edit_param(resolved, int_val, layer=layer, channel=channel)
+
+
+def apply_params_to_adapter(
+    adapter: PC4Adapter,
+    params: dict[str, Any],
+    *,
+    channel: int = 0,
+    layer: int = 1,
+    fm_patch_name: str = "CLONE FMEP",
+) -> None:
+    """Apply a dict of parameter updates, batching all `fm_*` knobs into one 163B DX7 VCED SysEx."""
+    fm_knobs: dict[str, float] = {}
+    other_knobs: dict[str, Any] = {}
+    for k, v in params.items():
+        if is_fm_ep_param(k):
+            fm_knobs[k.strip().lower()] = float(v)
+        else:
+            other_knobs[k] = v
+
+    if fm_knobs:
+        vced = build_fm_ep_vced(fm_knobs, name=fm_patch_name, channel=channel)
+        adapter.send_dx7_sysex(vced)
+    for k, v in other_knobs.items():
+        apply_param_to_adapter(adapter, k, v, channel=channel, layer=layer)
+
+
+@contextmanager
+def _open_capture_session(
+    engine: AudioCaptureEngine,
+    *,
+    pre_roll_s: float = 0.15,
+) -> Iterator[PersistentCaptureSession | None]:
+    """Open a PersistentCaptureSession when supported by the capture engine (else yield None)."""
+    session_fn = getattr(engine, "session", None)
+    if callable(session_fn):
+        with session_fn(pre_roll_s=pre_roll_s) as cap_sess:
+            yield cap_sess
+    else:
+        yield None
 
 
 def _validate_object_type(obj_type: str) -> ObjectType:
@@ -416,6 +468,8 @@ def _play_stimulus_and_record(
     stimulus: MidiProbeStimulus,
     *,
     channel: int = 0,
+    capture_session: PersistentCaptureSession | None = None,
+    max_tail_s: float | None = None,
 ) -> np.ndarray:
     """Trigger a MidiProbeStimulus on the PC4 and capture aligned stereo L/R audio back."""
     player = MidiPlayer(adapter.transport)
@@ -438,7 +492,18 @@ def _play_stimulus_and_record(
                 panic_on_exit=True,
             )
 
-    captured = engine.record_with_midi(_trigger, hold_s=stimulus.duration_s)
+    if capture_session is not None:
+        # Clear any lingering reverb/release tail before back-to-back persistent capture
+        adapter.send_cc(channel, 120, 0)
+        captured = capture_session.record_event(
+            _trigger,
+            hold_s=stimulus.duration_s,
+            max_tail_s=1.4 if max_tail_s is None else max_tail_s,
+        )
+    elif max_tail_s is not None:
+        captured = engine.record_with_midi(_trigger, hold_s=stimulus.duration_s, max_tail_s=max_tail_s)
+    else:
+        captured = engine.record_with_midi(_trigger, hold_s=stimulus.duration_s)
     return captured.to_stereo()
 
 
@@ -1121,7 +1186,15 @@ def cmd_scratch_save_as(
     ctx: typer.Context,
     obj_type: str = typer.Argument(..., help="Object type: program, multi, fx_chain, keymap, song."),
     name: str = typer.Argument(..., help="Object name (up to 20 ASCII chars)."),
-    slot: int | None = typer.Option(None, "--slot", help="Target User ID (>= 4096). Auto-allocates empty slot in scratch range if omitted."),
+    slot: int | None = typer.Option(None, "--slot", help="Target User ID (>= 4096). Auto-allocates empty slot if omitted."),
+    first_empty_user: bool = typer.Option(
+        False,
+        "--first-empty-user",
+        help="When --slot is omitted, allocate the first empty general User slot (>= 4096) instead of scratch (4900-4999).",
+    ),
+    channel: int | None = typer.Option(None, "--channel", "-c", min=0, max=15, help="Active Edit Buffer channel (auto-detected if omitted)."),
+    verify: bool = typer.Option(True, "--verify/--no-verify", help="Read back saved slot to verify Flash persistence."),
+    select: bool = typer.Option(True, "--select/--no-select", help="Select the newly saved Program on the active channel."),
     allow_overwrite_id: int | None = typer.Option(
         None,
         "--allow-overwrite-id",
@@ -1135,7 +1208,11 @@ def cmd_scratch_save_as(
     rt = _get_runtime(ctx, midi_port=midi_port, sysex_id=sysex_id, as_json=as_json)
     try:
         otype = _validate_object_type(obj_type)
+        verified_name = name
+        eff_ch: int | None = None
         with open_adapter(rt.midi_port, sysex_id=rt.sysex_id, config=rt.config) as adapter:
+            if otype == "program":
+                eff_ch = adapter.resolve_active_channel(channel)
             if slot is None:
                 if otype not in _PROBEABLE_OBJECT_TYPES:
                     raise SafetyViolationError(
@@ -1143,23 +1220,50 @@ def cmd_scratch_save_as(
                         f"(occupancy probing is only supported for {sorted(_PROBEABLE_OBJECT_TYPES)}). "
                         "Specify an explicit --slot >= 4096 with --allow-overwrite-id <slot>."
                     )
-                occupied: set[int] = set()
-                for candidate in range(adapter.safety.scratch_id_min, adapter.safety.scratch_id_max + 1):
-                    if adapter.is_slot_empty(otype, candidate):
-                        break
-                    occupied.add(candidate)
-                target_slot = adapter.safety.allocate_scratch_slot(
-                    occupied_ids=occupied, object_type=otype
-                )
-                try:
-                    adapter.save_object_as(otype, target_slot, name, allow_overwrite_id=allow_overwrite_id)
-                finally:
-                    adapter.safety.release_scratch_slot(target_slot, object_type=otype)
+                if first_empty_user:
+                    target_slot = adapter.find_first_empty_user_slot(otype)
+                    if otype == "program":
+                        assert eff_ch is not None
+                        adapter.commit_edit_buffer_program(
+                            target_slot, name, channel=eff_ch, allow_overwrite_id=allow_overwrite_id
+                        )
+                    else:
+                        adapter.save_object_as(otype, target_slot, name, allow_overwrite_id=allow_overwrite_id)
+                else:
+                    occupied: set[int] = set()
+                    for candidate in range(adapter.safety.scratch_id_min, adapter.safety.scratch_id_max + 1):
+                        if adapter.is_slot_empty(otype, candidate):
+                            break
+                        occupied.add(candidate)
+                    target_slot = adapter.safety.allocate_scratch_slot(
+                        occupied_ids=occupied, object_type=otype
+                    )
+                    try:
+                        if otype == "program":
+                            assert eff_ch is not None
+                            adapter.commit_edit_buffer_program(
+                                target_slot, name, channel=eff_ch, allow_overwrite_id=allow_overwrite_id
+                            )
+                        else:
+                            adapter.save_object_as(otype, target_slot, name, allow_overwrite_id=allow_overwrite_id)
+                    finally:
+                        adapter.safety.release_scratch_slot(target_slot, object_type=otype)
             else:
                 # Factory IDs fail immediately before probing; User IDs verify occupancy first
                 _ensure_slot_checked(adapter, otype, slot, allow_overwrite_id=allow_overwrite_id)
                 target_slot = slot
-                adapter.save_object_as(otype, target_slot, name, allow_overwrite_id=allow_overwrite_id)
+                if otype == "program":
+                    assert eff_ch is not None
+                    adapter.commit_edit_buffer_program(
+                        target_slot, name, channel=eff_ch, allow_overwrite_id=allow_overwrite_id
+                    )
+                else:
+                    adapter.save_object_as(otype, target_slot, name, allow_overwrite_id=allow_overwrite_id)
+
+            if verify and otype in _PROBEABLE_OBJECT_TYPES:
+                verified_name = adapter.verify_saved_object(otype, target_slot, settle_s=0.35)
+            if select and otype == "program" and eff_ch is not None:
+                adapter.select_program(target_slot, channel=eff_ch, use_native_sysex=True)
     except SafetyViolationError as exc:
         _fail(f"SAFETY REFUSED: {exc}", code=1)
         return
@@ -1168,9 +1272,22 @@ def cmd_scratch_save_as(
         return
 
     if rt.as_json:
-        _emit_json({"object_type": otype, "slot": target_slot, "name": name})
+        _emit_json(
+            {
+                "object_type": otype,
+                "slot": target_slot,
+                "name": verified_name or name,
+                "verified": verify and otype in _PROBEABLE_OBJECT_TYPES,
+                "selected": bool(select and otype == "program"),
+                "channel": eff_ch,
+            }
+        )
     else:
-        console.print(f"[green]Saved {otype} [bold]{name!r}[/bold] to User slot [bold]{target_slot}[/bold].[/green]")
+        console.print(
+            f"[green]Saved {otype} [bold]{(verified_name or name)!r}[/bold] to User slot [bold]{target_slot}[/bold]"
+            + (" (verified & selected on PC4)" if (verify and select and otype == "program") else "")
+            + ".[/green]"
+        )
 
 
 @scratch_app.command("delete")
@@ -1711,6 +1828,8 @@ def cmd_clone_start(
     instrument: str = typer.Option("synth", "--instrument", help="Target instrument hint (synth, piano, ep, bass, guitar, etc.)."),
     separate: Literal["none", "auto", "roformer", "htdemucs_6s"] = typer.Option("none", "--separate", help="Stem separation backend."),
     session_dir: Annotated[Path | None, typer.Option("--session-dir", help="Output session directory.")] = None,
+    auto_slice: bool = typer.Option(True, "--auto-slice/--no-auto-slice", help="Auto-slice cleanest single event (1.2-2.8s) from long excerpts."),
+    max_probe: float = typer.Option(1.8, "--max-probe", min=0.2, max=6.0, help="Max MIDI probe hold duration in seconds."),
     audio_device: str | None = typer.Option(None, "--audio-device"),
     input_channels: str | None = typer.Option(None, "--input-channels"),
     sample_rate: int = typer.Option(48000, "--sample-rate", min=8000, max=192000),
@@ -1732,6 +1851,8 @@ def cmd_clone_start(
             sample_rate=sample_rate,
             audio_device=rt.audio_device,
             input_channels=rt.input_channels,
+            auto_slice_event=auto_slice,
+            max_probe_s=max_probe,
         )
     except Exception as exc:
         _fail(str(exc))
@@ -1768,14 +1889,16 @@ def cmd_clone_audition(
     ctx: typer.Context,
     session_dir: Annotated[Path, typer.Option("--session", "--session-dir", help="Cloning session directory.")],
     programs: str = typer.Option("1,43,128", "--programs", help="Comma-separated candidate Program IDs to audition."),
-    channel: int = typer.Option(0, "--channel", "-c", min=0, max=15),
+    channel: int | None = typer.Option(None, "--channel", "-c", min=0, max=15, help="MIDI channel (auto-detected if omitted)."),
+    all_artifacts: bool = typer.Option(False, "--all-artifacts/--winner-only", help="Generate PNG/AB WAV for every candidate instead of only the #1 winner."),
+    fast_tail: float = typer.Option(1.3, "--fast-tail", min=0.2, max=6.0, help="Max reverb tail seconds during fast audition."),
     audio_device: str | None = typer.Option(None, "--audio-device"),
     input_channels: str | None = typer.Option(None, "--input-channels"),
     midi_port: str | None = typer.Option(None, "--midi-port"),
     sysex_id: int | None = typer.Option(None, "--sysex-id", min=0, max=127),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
-    """Phase A: Batch-audition candidate factory PC4 Programs and rank by acoustic similarity."""
+    """Phase A: Batch-audition candidate PC4 Programs using a persistent stream and cached fast loss."""
     rt = _get_runtime(
         ctx,
         midi_port=midi_port,
@@ -1794,13 +1917,26 @@ def cmd_clone_audition(
         engine = create_capture_engine(dev, chans, session.config.sample_rate)
 
         with open_adapter(rt.midi_port, sysex_id=rt.sysex_id, config=rt.config) as adapter:
+            eff_ch = adapter.resolve_active_channel(channel)
             candidates = [(pid, f"Program_{pid}") for pid in prog_ids]
 
-            def _select_and_record(pid: int, stim: MidiProbeStimulus) -> np.ndarray:
-                adapter.select_program(pid, channel=channel)
-                return _play_stimulus_and_record(adapter, engine, stim, channel=channel)
+            with _open_capture_session(engine) as cap_sess:
+                def _select_and_record(pid: int, stim: MidiProbeStimulus) -> np.ndarray:
+                    adapter.select_program(pid, channel=eff_ch, use_native_sysex=True)
+                    return _play_stimulus_and_record(
+                        adapter,
+                        engine,
+                        stim,
+                        channel=eff_ch,
+                        capture_session=cap_sess,
+                        max_tail_s=fast_tail,
+                    )
 
-            result = session.audition_factory_programs(candidates, _select_and_record)
+                result = session.audition_factory_programs(
+                    candidates,
+                    _select_and_record,
+                    generate_all_artifacts=all_artifacts,
+                )
     except Exception as exc:
         _fail(str(exc))
         return
@@ -1829,8 +1965,8 @@ def cmd_clone_audition(
 def cmd_clone_iterate(
     ctx: typer.Context,
     session_dir: Annotated[Path, typer.Option("--session", "--session-dir", help="Cloning session directory.")],
-    param: Annotated[list[str] | None, typer.Option("--param", "-p", help="Repeatable key=value edit (e.g. cutoff=80 or cc:74=80).")] = None,
-    channel: int = typer.Option(0, "--channel", "-c", min=0, max=15),
+    param: Annotated[list[str] | None, typer.Option("--param", "-p", help="Repeatable key=value edit (e.g. cutoff=80, fm_tine_level=82, or cc:74=80).")] = None,
+    channel: int | None = typer.Option(None, "--channel", "-c", min=0, max=15, help="MIDI channel (auto-detected if omitted)."),
     layer: int = typer.Option(1, "--layer", "-l", min=1, max=32),
     label: str = typer.Option("", "--label", help="Optional label for this iteration."),
     audio_device: str | None = typer.Option(None, "--audio-device"),
@@ -1862,10 +1998,11 @@ def cmd_clone_iterate(
         engine = create_capture_engine(dev, chans, session.config.sample_rate)
 
         with open_adapter(rt.midi_port, sysex_id=rt.sysex_id, config=rt.config) as adapter:
+            eff_ch = adapter.resolve_active_channel(channel)
+
             def _apply_and_record(pdict: dict[str, Any], stim: MidiProbeStimulus) -> np.ndarray:
-                for k, v in pdict.items():
-                    apply_param_to_adapter(adapter, k, v, channel=channel, layer=layer)
-                return _play_stimulus_and_record(adapter, engine, stim, channel=channel)
+                apply_params_to_adapter(adapter, pdict, channel=eff_ch, layer=layer)
+                return _play_stimulus_and_record(adapter, engine, stim, channel=eff_ch)
 
             record, report = session.run_single_iteration(edits, _apply_and_record, label=label)
     except Exception as exc:
@@ -1901,10 +2038,13 @@ def cmd_clone_iterate(
 def cmd_clone_optimize(
     ctx: typer.Context,
     session_dir: Annotated[Path, typer.Option("--session", "--session-dir", help="Cloning session directory.")],
-    params: str = typer.Option("cutoff,resonance,attack,release", "--params", help="Comma-separated params ('cutoff' or 'cutoff:20:115:64')."),
-    method: Literal["powell", "nelder_mead", "coordinate", "optuna"] = typer.Option("powell", "--method"),
-    trials: int = typer.Option(25, "--trials", min=1, max=200),
-    channel: int = typer.Option(0, "--channel", "-c", min=0, max=15),
+    params: str = typer.Option("cutoff,resonance,attack,release", "--params", help="Comma-separated params ('cutoff', 'fm_tine_level', or 'cutoff:20:115:64')."),
+    method: Literal["auto", "powell", "nelder_mead", "coordinate", "adaptive_coordinate", "optuna"] = typer.Option("auto", "--method"),
+    trials: int = typer.Option(20, "--trials", min=1, max=200),
+    fast_tail: float = typer.Option(1.2, "--fast-tail", min=0.2, max=6.0, help="Max reverb tail seconds during fast optimization trials."),
+    prune: bool = typer.Option(True, "--prune/--no-prune", help="Automatically prune dead/unmapped knobs before main search."),
+    patience: int = typer.Option(6, "--patience", min=0, max=50, help="Early-stopping patience (0 disables)."),
+    channel: int | None = typer.Option(None, "--channel", "-c", min=0, max=15, help="MIDI channel (auto-detected if omitted)."),
     layer: int = typer.Option(1, "--layer", "-l", min=1, max=32),
     audio_device: str | None = typer.Option(None, "--audio-device"),
     input_channels: str | None = typer.Option(None, "--input-channels"),
@@ -1912,7 +2052,7 @@ def cmd_clone_optimize(
     sysex_id: int | None = typer.Option(None, "--sysex-id", min=0, max=127),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
-    """Phase C: Derivative-free continuous parameter optimization directly against live PC4 audio."""
+    """Phase C: Fast derivative-free continuous parameter optimization directly against live PC4 audio."""
     rt = _get_runtime(
         ctx,
         midi_port=midi_port,
@@ -1931,14 +2071,29 @@ def cmd_clone_optimize(
         engine = create_capture_engine(dev, chans, session.config.sample_rate)
 
         with open_adapter(rt.midi_port, sysex_id=rt.sysex_id, config=rt.config) as adapter:
-            def _apply_and_record(pdict: dict[str, float], stim: MidiProbeStimulus) -> np.ndarray:
-                for k, v in pdict.items():
-                    apply_param_to_adapter(adapter, k, v, channel=channel, layer=layer)
-                return _play_stimulus_and_record(adapter, engine, stim, channel=channel)
+            eff_ch = adapter.resolve_active_channel(channel)
+            with _open_capture_session(engine) as cap_sess:
+                def _apply_and_record(pdict: dict[str, float], stim: MidiProbeStimulus) -> np.ndarray:
+                    apply_params_to_adapter(adapter, pdict, channel=eff_ch, layer=layer)
+                    return _play_stimulus_and_record(
+                        adapter,
+                        engine,
+                        stim,
+                        channel=eff_ch,
+                        capture_session=cap_sess,
+                        max_tail_s=fast_tail,
+                    )
 
-            opt_res = session.optimize_parameters(
-                specs, _apply_and_record, method=method, max_trials=trials
-            )
+                opt_res = session.optimize_parameters(
+                    specs,
+                    _apply_and_record,
+                    method=method,
+                    max_trials=trials,
+                    prune_dead_knobs=prune,
+                    patience=patience,
+                )
+            # Re-apply winning parameters so Edit Buffer holds the exact best sound
+            apply_params_to_adapter(adapter, opt_res.best_params, channel=eff_ch, layer=layer)
         best_iter = session.best_iteration()
     except Exception as exc:
         _fail(str(exc))
@@ -1968,8 +2123,8 @@ def cmd_clone_verify(
     session_dir: Annotated[Path, typer.Option("--session", "--session-dir", help="Cloning session directory.")],
     notes: str = typer.Option("C3,C4,C5", "--notes", help="Comma-separated notes across registers."),
     velocities: str = typer.Option("55,110", "--velocities", help="Comma-separated MIDI velocities."),
-    duration: float = typer.Option(0.8, "--duration", min=0.1),
-    channel: int = typer.Option(0, "--channel", "-c", min=0, max=15),
+    duration: float = typer.Option(0.6, "--duration", min=0.1),
+    channel: int | None = typer.Option(None, "--channel", "-c", min=0, max=15, help="MIDI channel (auto-detected if omitted)."),
     audio_device: str | None = typer.Option(None, "--audio-device"),
     input_channels: str | None = typer.Option(None, "--input-channels"),
     midi_port: str | None = typer.Option(None, "--midi-port"),
@@ -1997,18 +2152,24 @@ def cmd_clone_verify(
         engine = create_capture_engine(dev, chans, session.config.sample_rate)
 
         with open_adapter(rt.midi_port, sysex_id=rt.sysex_id, config=rt.config) as adapter:
+            eff_ch = adapter.resolve_active_channel(channel)
             player = MidiPlayer(adapter.transport)
 
-            def _play_cell(midi_note: int, vel: int, dur: float) -> np.ndarray:
-                cap = engine.record_with_midi(
-                    lambda: player.play_note(midi_note, velocity=vel, duration_s=dur, channel=channel),
-                    hold_s=dur,
-                )
-                return cap.to_stereo()
+            with _open_capture_session(engine) as cap_sess:
+                def _play_cell(midi_note: int, vel: int, dur: float) -> np.ndarray:
+                    def _trig() -> None:
+                        player.play_note(midi_note, velocity=vel, duration_s=dur, channel=eff_ch)
 
-            sweep = session.verify_register_velocity(
-                _play_cell, notes=midi_notes, velocities=vel_list, duration_s=duration
-            )
+                    if cap_sess is not None:
+                        adapter.send_cc(eff_ch, 120, 0)
+                        cap = cap_sess.record_event(_trig, hold_s=dur, max_tail_s=1.0)
+                    else:
+                        cap = engine.record_with_midi(_trig, hold_s=dur)
+                    return cap.to_stereo()
+
+                sweep = session.verify_register_velocity(
+                    _play_cell, notes=midi_notes, velocities=vel_list, duration_s=duration
+                )
     except Exception as exc:
         _fail(str(exc))
         return
@@ -2035,6 +2196,247 @@ def cmd_clone_verify(
     console.print(table)
     for w in sweep.warnings:
         console.print(f"[yellow]Warning:[/yellow] {w}")
+
+
+@clone_app.command("auto")
+def cmd_clone_auto(
+    ctx: typer.Context,
+    audio_file: Annotated[Path, typer.Argument(help="Target song or isolated sample (.wav/.flac/.mp3/.m4a).")],
+    start: str | None = typer.Option(None, "--start", help="Excerpt start time (seconds or MM:SS)."),
+    end: str | None = typer.Option(None, "--end", help="Excerpt end time (seconds or MM:SS)."),
+    instrument: str = typer.Option("ep", "--instrument", help="Target instrument hint (ep, piano, synth, etc.)."),
+    separate: Literal["none", "auto", "roformer", "htdemucs_6s"] = typer.Option("none", "--separate", help="Stem separation backend."),
+    session_dir: Annotated[Path | None, typer.Option("--session-dir", help="Output session directory.")] = None,
+    programs: str = typer.Option("", "--programs", help="Comma-separated candidate Program IDs to audition (e.g. '4166,4189,4192')."),
+    include_dx7_ep: bool = typer.Option(False, "--include-dx7-ep/--no-include-dx7-ep", help="Also audition & optimize parametric DX7 6-op FM EP VCED template (only if synth accepts live F0 43 VCED)."),
+    params: str = typer.Option("", "--params", help="Optional override comma-separated optimization params."),
+    method: Literal["auto", "powell", "nelder_mead", "coordinate", "adaptive_coordinate", "optuna"] = typer.Option("auto", "--method"),
+    trials: int = typer.Option(15, "--trials", min=1, max=200, help="Optimization trial budget."),
+    fast_tail: float = typer.Option(1.2, "--fast-tail", min=0.2, max=6.0, help="Max tail seconds during fast audition/optimization."),
+    max_probe: float = typer.Option(1.6, "--max-probe", min=0.2, max=6.0, help="Max probe hold duration in seconds."),
+    verify: bool = typer.Option(True, "--verify/--no-verify", help="Run fast multi-register & velocity verification sweep."),
+    save_name: str | None = typer.Option(None, "--save-name", help="If set, save winning Program to PC4 User Flash and select it."),
+    save_slot: int | None = typer.Option(None, "--save-slot", help="Explicit empty User slot (>= 4096); auto-finds first empty User slot if omitted."),
+    allow_overwrite_id: int | None = typer.Option(None, "--allow-overwrite-id", help="Explicitly allow overwriting this exact User ID."),
+    channel: int | None = typer.Option(None, "--channel", "-c", min=0, max=15, help="MIDI channel (auto-detected from PC4 if omitted)."),
+    layer: int = typer.Option(1, "--layer", "-l", min=1, max=32),
+    audio_device: str | None = typer.Option(None, "--audio-device"),
+    input_channels: str | None = typer.Option(None, "--input-channels"),
+    sample_rate: int = typer.Option(48000, "--sample-rate", min=8000, max=192000),
+    midi_port: str | None = typer.Option(None, "--midi-port"),
+    sysex_id: int | None = typer.Option(None, "--sysex-id", min=0, max=127),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """One-shot fast closed-loop cloning: Stage 0 -> Phase A audition -> Phase C optimize -> Phase D verify -> optional Flash save."""
+    rt = _get_runtime(
+        ctx,
+        midi_port=midi_port,
+        sysex_id=sysex_id,
+        audio_device=audio_device,
+        input_channels=input_channels,
+        as_json=as_json,
+    )
+    t_start = time.perf_counter()
+    try:
+        start_s = parse_time_seconds(start)
+        end_s = parse_time_seconds(end)
+        sdir = session_dir or (Path("sessions") / f"{audio_file.stem}_auto_{int(time.time())}")
+        session = CloningSession.create(
+            sdir,
+            audio_file,
+            start_s=start_s,
+            end_s=end_s,
+            separate_backend=separate,
+            target_instrument=instrument,
+            sample_rate=sample_rate,
+            audio_device=rt.audio_device,
+            input_channels=rt.input_channels,
+            auto_slice_event=True,
+            max_probe_s=max_probe,
+        )
+        engine = create_capture_engine(session.config.audio_device, session.config.input_channels, session.config.sample_rate)
+        prog_ids = _parse_int_list(programs)
+        saved_info: dict[str, Any] | None = None
+
+        with open_adapter(rt.midi_port, sysex_id=rt.sysex_id, config=rt.config) as adapter:
+            eff_ch = adapter.resolve_active_channel(channel)
+            player = MidiPlayer(adapter.transport)
+
+            with _open_capture_session(engine) as cap_sess:
+                audition_res = None
+                best_source: Literal["program", "dx7_fm_ep"] = "program"
+                best_prog_id: int | None = None
+                best_seed_sim = -1.0
+
+                if prog_ids:
+                    candidates = [(pid, f"Program_{pid}") for pid in prog_ids]
+
+                    def _sel_rec(pid: int, stim: MidiProbeStimulus) -> np.ndarray:
+                        adapter.select_program(pid, channel=eff_ch, use_native_sysex=True)
+                        return _play_stimulus_and_record(
+                            adapter, engine, stim, channel=eff_ch, capture_session=cap_sess, max_tail_s=fast_tail
+                        )
+
+                    audition_res = session.audition_factory_programs(
+                        candidates, _sel_rec, generate_all_artifacts=False
+                    )
+                    if audition_res.best_program_id is not None:
+                        best_prog_id = audition_res.best_program_id
+                        best_seed_sim = audition_res.best_similarity_score
+
+                # Audition built-in parametric DX7 6-op FM EP template alongside PC4 programs
+                if include_dx7_ep:
+                    from kurzweil_control.cloning.metrics import compute_fast_loss
+
+                    pre_eb_name: str | None = None
+                    try:
+                        pre_eb_name = adapter.read_edit_buffer(channel=eff_ch).name
+                    except Exception:
+                        pre_eb_name = None
+
+                    dx7_name = (save_name or "CLONE FMEP")[:10]
+                    vced = build_fm_ep_vced(name=dx7_name, channel=eff_ch)
+                    adapter.send_dx7_sysex(vced)
+                    time.sleep(0.05)
+
+                    # Verify whether synth actually loaded the DX7 VCED into the Edit Buffer
+                    dx7_accepted = True
+                    try:
+                        post_eb = adapter.read_edit_buffer(channel=eff_ch)
+                        if pre_eb_name is not None and post_eb.name == pre_eb_name and post_eb.name != dx7_name.strip():
+                            dx7_accepted = False
+                    except Exception:
+                        pass
+
+                    if dx7_accepted:
+                        dx7_audio = _play_stimulus_and_record(
+                            adapter, engine, session.config.stimulus, channel=eff_ch, capture_session=cap_sess, max_tail_s=fast_tail
+                        )
+                        _, dx7_sim, _ = compute_fast_loss(
+                            session.precomputed_target, dx7_audio, session.config.sample_rate
+                        )
+                        if dx7_sim > best_seed_sim:
+                            best_source = "dx7_fm_ep"
+                            best_seed_sim = dx7_sim
+                            best_prog_id = None
+                        elif best_prog_id is not None:
+                            adapter.select_program(best_prog_id, channel=eff_ch, use_native_sysex=True)
+                    elif best_prog_id is not None:
+                        adapter.select_program(best_prog_id, channel=eff_ch, use_native_sysex=True)
+
+                # Choose parameter specs: explicit override, DX7 FM EP knobs, or PC4 CC knobs
+                if params.strip():
+                    specs = [_parse_param_spec(p) for p in params.split(",") if p.strip()]
+                elif best_source == "dx7_fm_ep":
+                    specs = list(FM_EP_PARAM_SPECS)
+                else:
+                    specs = [
+                        ParameterSpec(name="cutoff", min_val=20.0, max_val=120.0, initial=76.0, integer=True),
+                        ParameterSpec(name="resonance", min_val=10.0, max_val=100.0, initial=55.0, integer=True),
+                        ParameterSpec(name="release", min_val=20.0, max_val=120.0, initial=80.0, integer=True),
+                        ParameterSpec(name="reverb_mix", min_val=15.0, max_val=125.0, initial=85.0, integer=True),
+                        ParameterSpec(name="chorus_mix", min_val=10.0, max_val=115.0, initial=70.0, integer=True),
+                    ]
+
+                if best_source == "program" and best_prog_id is not None:
+                    adapter.select_program(best_prog_id, channel=eff_ch, use_native_sysex=True)
+
+                def _opt_rec(pdict: dict[str, float], stim: MidiProbeStimulus) -> np.ndarray:
+                    apply_params_to_adapter(
+                        adapter, pdict, channel=eff_ch, layer=layer, fm_patch_name=(save_name or "CLONE FMEP")
+                    )
+                    return _play_stimulus_and_record(
+                        adapter, engine, stim, channel=eff_ch, capture_session=cap_sess, max_tail_s=fast_tail
+                    )
+
+                opt_res = session.optimize_parameters(
+                    specs,
+                    _opt_rec,
+                    method=method,
+                    max_trials=trials,
+                    prune_dead_knobs=True,
+                    patience=6,
+                )
+                # Leave winning parameters loaded in the PC4 Edit Buffer
+                apply_params_to_adapter(
+                    adapter, opt_res.best_params, channel=eff_ch, layer=layer, fm_patch_name=(save_name or "CLONE FMEP")
+                )
+
+                verify_res = None
+                if verify:
+                    def _play_cell(midi_note: int, vel: int, dur: float) -> np.ndarray:
+                        def _trig() -> None:
+                            player.play_note(midi_note, velocity=vel, duration_s=dur, channel=eff_ch)
+
+                        if cap_sess is not None:
+                            adapter.send_cc(eff_ch, 120, 0)
+                            cap = cap_sess.record_event(_trig, hold_s=dur, max_tail_s=0.9)
+                        else:
+                            cap = engine.record_with_midi(_trig, hold_s=dur)
+                        return cap.to_stereo()
+
+                    verify_res = session.verify_register_velocity(
+                        _play_cell, notes=(48, 60, 72), velocities=(55, 110), duration_s=0.55
+                    )
+
+            if save_name:
+                saved_slot, verified_name, used_ch = adapter.save_program_to_user_slot(
+                    save_slot,
+                    save_name,
+                    channel=eff_ch,
+                    allow_overwrite_id=allow_overwrite_id,
+                    select_after_save=True,
+                    verify=True,
+                )
+                saved_info = {
+                    "slot": saved_slot,
+                    "name": verified_name,
+                    "channel": used_ch,
+                    "verified": True,
+                    "selected": True,
+                }
+
+        best_iter = session.best_iteration()
+        auto_result = AutoCloneResult(
+            session_dir=str(session.root.resolve()),
+            audition=audition_res,
+            optimization=opt_res,
+            verification=verify_res,
+            best_program_id=best_prog_id,
+            best_source=best_source,
+            best_params=dict(opt_res.best_params),
+            best_similarity_score=opt_res.best_similarity_score,
+            best_loss=opt_res.best_loss,
+            best_artifacts=best_iter.artifacts if best_iter else None,
+            elapsed_s=round(time.perf_counter() - t_start, 2),
+        )
+    except Exception as exc:
+        _fail(str(exc))
+        return
+
+    payload = auto_result.model_dump(mode="json")
+    if saved_info is not None:
+        payload["saved_program"] = saved_info
+    if rt.as_json:
+        _emit_json(payload)
+        return
+    console.print(
+        Panel.fit(
+            f"Session: [bold cyan]{auto_result.session_dir}[/bold cyan]  |  Elapsed: [bold]{auto_result.elapsed_s:.1f}s[/bold]\n"
+            f"Winner: [magenta]{auto_result.best_source}[/magenta]"
+            + (f" (Program {auto_result.best_program_id})" if auto_result.best_program_id is not None else "")
+            + f"  |  Similarity: [bold green]{auto_result.best_similarity_score:.1f}%[/bold green]  |  Loss: {auto_result.best_loss:.4f}\n"
+            f"Method: {opt_res.method} ({opt_res.num_trials} trials, pruned={opt_res.pruned_params}, early_stop={opt_res.stopped_early})\n"
+            f"Best Params: {auto_result.best_params}\n"
+            + (f"Best A/B WAV: {auto_result.best_artifacts.ab_wav}\n" if auto_result.best_artifacts else "")
+            + (
+                f"[bold green]Saved & Selected Program {saved_info['slot']} ({saved_info['name']!r}) on PC4.[/bold green]"
+                if saved_info
+                else ""
+            ),
+            title="Auto Closed-Loop Clone Complete",
+        )
+    )
 
 
 # ---------------------------------------------------------------------------

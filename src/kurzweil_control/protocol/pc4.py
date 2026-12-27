@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -358,7 +359,7 @@ class PC4Adapter(KurzweilAdapter):
             PC4ProgramSection.COMMON,
             timeout_s=timeout_s,
         )
-        if comm.is_not_found:
+        if comm.is_not_found or (comm.is_ok and comm.object_id != pid):
             raise KeyError(f"PC4 Program ID {pid} does not exist (status=0x24)")
         if not comm.is_ok:
             raise SysExError(f"Failed to read Program {pid} common (status=0x{comm.status:02X})")
@@ -440,7 +441,7 @@ class PC4Adapter(KurzweilAdapter):
             PC4MultiSection.BASE,
             timeout_s=timeout_s,
         )
-        if base.is_not_found:
+        if base.is_not_found or (base.is_ok and base.object_id != mid):
             raise KeyError(f"PC4 Multi ID {mid} does not exist (status=0x24)")
         if not base.is_ok:
             raise SysExError(f"Failed to read Multi {mid} base (status=0x{base.status:02X})")
@@ -504,7 +505,7 @@ class PC4Adapter(KurzweilAdapter):
             PC4FXChainSection.BASE_AND_BOXES,
             timeout_s=timeout_s,
         )
-        if base.is_not_found:
+        if base.is_not_found or (base.is_ok and base.object_id != cid):
             raise KeyError(f"PC4 FX Chain ID {cid} does not exist (status=0x24)")
         if not base.is_ok:
             raise SysExError(f"Failed to read FX Chain {cid} (status=0x{base.status:02X})")
@@ -574,7 +575,7 @@ class PC4Adapter(KurzweilAdapter):
             raise ValueError(f"Unsupported object_type for section read: {object_type!r}")
         cmd, section = _OBJECT_TYPE_TO_SECTION_CMD[object_type]
         resp = self.read_object_section(cmd, object_id, section)
-        if resp.is_not_found:
+        if resp.is_not_found or (resp.is_ok and resp.object_id != object_id):
             raise KeyError(f"PC4 {object_type} ID {object_id} not found (status=0x24)")
         if not resp.is_ok:
             raise SysExError(
@@ -593,13 +594,21 @@ class PC4Adapter(KurzweilAdapter):
         *,
         timeout_s: float | None = None,
     ) -> bool:
-        """Check whether a Program, Multi, or FX Chain ID is empty (status=0x24)."""
+        """Check whether a Program, Multi, or FX Chain ID is empty.
+
+        Note: On PC4 OS 4.46, Dump_Request uses FindNext semantics — probing an empty
+        slot returns status=0x01 OK with `resp.object_id > object_id` whenever any higher
+        object exists, and status=0x24 NOT_FOUND only when no object exists at or above
+        `object_id`. Both cases indicate `object_id` itself is empty.
+        """
         if object_type not in _OBJECT_TYPE_TO_SECTION_CMD:
             raise ValueError(f"Unsupported object_type for slot check: {object_type!r}")
         cmd, section = _OBJECT_TYPE_TO_SECTION_CMD[object_type]
         resp = self.read_object_section(cmd, object_id, section, timeout_s=timeout_s)
-        if resp.is_not_found:
+        if resp.is_not_found or (resp.is_ok and resp.object_id != object_id):
             self._safety.mark_slot_free(object_id, object_type=object_type)
+            if resp.is_ok and resp.object_id >= self._safety.factory_id_limit:
+                self._safety.mark_slot_occupied(resp.object_id, object_type=object_type)
             return True
         if resp.is_ok:
             if object_id >= self._safety.factory_id_limit:
@@ -619,7 +628,10 @@ class PC4Adapter(KurzweilAdapter):
         timeout_s: float = 0.5,
         max_scan: int = 512,
     ) -> list[ObjectSummary]:
-        """Scan a bounded range of PC4 object IDs and return summaries of all existing objects."""
+        """Scan a bounded range of PC4 object IDs and return summaries of all existing objects.
+
+        Leverages PC4 FindNext semantics (`resp.object_id >= oid`) to skip empty gaps cleanly.
+        """
         if object_type not in _OBJECT_TYPE_TO_SECTION_CMD:
             raise ValueError(f"Unsupported object_type for listing: {object_type!r}")
         if isinstance(max_scan, bool) or not isinstance(max_scan, int) or max_scan < 1:
@@ -653,28 +665,180 @@ class PC4Adapter(KurzweilAdapter):
 
         results: list[ObjectSummary] = []
         occupied_user: set[int] = set()
-        for oid in range(start, end + 1):
+        oid = start
+        while oid <= end:
             resp = self.read_object_section(cmd, oid, section, timeout_s=timeout_s)
             if resp.is_not_found:
                 if oid >= self._safety.factory_id_limit:
                     self._safety.mark_slot_free(oid, object_type=object_type)
+                oid += 1
                 continue
             if resp.is_ok:
-                is_factory = oid < self._safety.factory_id_limit
+                found_id = resp.object_id
+                if found_id < oid:
+                    # Guard against non-monotonic responses
+                    oid += 1
+                    continue
+                if found_id > oid and oid >= self._safety.factory_id_limit:
+                    self._safety.mark_slot_free(oid, object_type=object_type)
+                if found_id > end:
+                    # FindNext jumped past our scan window; remaining slots in [oid..end] are empty
+                    if found_id >= self._safety.factory_id_limit:
+                        self._safety.mark_slot_occupied(found_id, object_type=object_type)
+                    break
+                is_factory = found_id < self._safety.factory_id_limit
                 if not is_factory:
-                    occupied_user.add(oid)
+                    occupied_user.add(found_id)
                 results.append(
                     ObjectSummary(
-                        object_id=oid,
+                        object_id=found_id,
                         object_type=object_type,
                         name=resp.name or "",
                         is_factory=is_factory,
                         size_bytes=len(resp.payload_8bit),
                     )
                 )
+                oid = found_id + 1
+                continue
+            oid += 1
         if occupied_user:
             self._safety.record_occupied(occupied_user, object_type=object_type)
         return results
+
+    def resolve_active_channel(self, channel: int | None = None) -> int:
+        """Return validated channel if given, else query live active PC4 channel (fallback 0)."""
+        if channel is not None:
+            return self._safety.validate_channel(channel)
+        try:
+            return self.get_active_channel()
+        except Exception:
+            return 0
+
+    def find_first_empty_user_slot(
+        self,
+        object_type: ObjectType = "program",
+        *,
+        start_id: int | None = None,
+        end_id: int | None = None,
+        timeout_s: float = 0.5,
+    ) -> int:
+        """Find a verified-empty User slot (>= 4096) in O(log N) SysEx probes.
+
+        Uses exponential bracketing followed by binary search on contiguous User banks
+        (typical ~10-15 probes instead of 160+ linear scans), always verifying via
+        `is_slot_empty()` so SafetyGuard records the slot as verified empty.
+        """
+        if object_type not in _OBJECT_TYPE_TO_SECTION_CMD:
+            raise ValueError(f"Unsupported object_type for empty-slot search: {object_type!r}")
+        lo_bound = self._safety.factory_id_limit if start_id is None else max(
+            self._safety.factory_id_limit, self._safety.validate_object_id(start_id)
+        )
+        # Default upper bound stays below the scratch range when searching general User slots
+        default_hi = max(lo_bound, self._safety.scratch_id_min - 1)
+        hi_bound = default_hi if end_id is None else self._safety.validate_object_id(end_id)
+        if hi_bound < lo_bound:
+            raise ValueError(f"end_id ({hi_bound}) must be >= start_id ({lo_bound})")
+
+        if self.is_slot_empty(object_type, lo_bound, timeout_s=timeout_s):
+            return lo_bound
+
+        # Exponentially probe forward to bracket an empty slot
+        step = 1
+        last_occupied = lo_bound
+        first_empty: int | None = None
+        while last_occupied < hi_bound:
+            probe = min(hi_bound, last_occupied + step)
+            if self.is_slot_empty(object_type, probe, timeout_s=timeout_s):
+                first_empty = probe
+                break
+            last_occupied = probe
+            step *= 2
+
+        if first_empty is None:
+            raise SafetyViolationError(
+                f"No empty User {object_type} slot found in {lo_bound}..{hi_bound}."
+            )
+
+        # Binary search [last_occupied + 1 .. first_empty] for the lowest empty slot in the bracket
+        lo = last_occupied + 1
+        hi = first_empty
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if self.is_slot_empty(object_type, mid, timeout_s=timeout_s):
+                hi = mid
+            else:
+                lo = mid + 1
+
+        # Final fail-closed verification
+        if not self.is_slot_empty(object_type, hi, timeout_s=timeout_s):
+            raise SafetyViolationError(
+                f"Slot {hi} became occupied during empty-slot search for {object_type}."
+            )
+        return hi
+
+    def verify_saved_object(
+        self,
+        object_type: ObjectType,
+        slot_id: int,
+        *,
+        settle_s: float = 0.35,
+        timeout_s: float | None = None,
+    ) -> str:
+        """Verify that a saved Flash object actually exists on the synth (not status=0x24)."""
+        if object_type not in _OBJECT_TYPE_TO_SECTION_CMD:
+            raise ValueError(f"Unsupported object_type for save verification: {object_type!r}")
+        if settle_s > 0:
+            time.sleep(settle_s)
+        cmd, section = _OBJECT_TYPE_TO_SECTION_CMD[object_type]
+        resp = self.read_object_section(cmd, slot_id, section, timeout_s=timeout_s)
+        if resp.is_not_found or (resp.is_ok and resp.object_id != slot_id):
+            raise SysExError(
+                f"Save verification failed: PC4 {object_type} ID {slot_id} does not exist "
+                "(status=0x24) after commit."
+            )
+        if not resp.is_ok:
+            raise SysExError(
+                f"Save verification failed for PC4 {object_type} ID {slot_id} "
+                f"(status=0x{resp.status:02X})."
+            )
+        return resp.name or ""
+
+    def save_program_to_user_slot(
+        self,
+        slot_id: int | None,
+        name: str,
+        *,
+        channel: int | None = None,
+        allow_overwrite_id: int | None = None,
+        select_after_save: bool = True,
+        verify: bool = True,
+        settle_s: float = 0.35,
+    ) -> tuple[int, str, int]:
+        """Commit the active Edit Buffer Program to a safe User slot, verify readback, and select it.
+
+        Uses `commit_edit_buffer_program` (cmd=0x02, flag=0x11 — verified on PC4 OS 4.46).
+        Returns `(saved_slot_id, verified_name, active_channel)`.
+        """
+        eff_ch = self.resolve_active_channel(channel)
+        target_slot = (
+            self.find_first_empty_user_slot("program")
+            if slot_id is None
+            else self._safety.validate_object_id(slot_id)
+        )
+        self.commit_edit_buffer_program(
+            target_slot,
+            name,
+            channel=eff_ch,
+            allow_overwrite_id=allow_overwrite_id,
+        )
+        verified_name = name
+        if verify:
+            verified_name = self.verify_saved_object(
+                "program", target_slot, settle_s=settle_s
+            )
+        if select_after_save:
+            self.select_program(target_slot, channel=eff_ch, use_native_sysex=True)
+        return target_slot, verified_name, eff_ch
 
     def snapshot_occupied_user_slots(
         self,

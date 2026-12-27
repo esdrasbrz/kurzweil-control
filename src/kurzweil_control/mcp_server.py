@@ -18,7 +18,7 @@ try:
 except ImportError:  # pragma: no cover - mcp 1.x compatibility
     from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[attr-defined,no-redef]
 
-from kurzweil_control.audio.capture import AudioCaptureEngine
+from kurzweil_control.audio.capture import AudioCaptureEngine, PersistentCaptureSession
 from kurzweil_control.audio.devices import (
     AudioDeviceInfo,
     InputProbeResult,
@@ -29,12 +29,19 @@ from kurzweil_control.audio.devices import (
 from kurzweil_control.cli import (
     FRIENDLY_CC_MAP,
     _load_cloning_session,
-    apply_param_to_adapter,
+    _open_capture_session,
+    apply_params_to_adapter,
     normalize_edit_path,
     parse_time_seconds,
 )
+from kurzweil_control.cloning.fm_ep import (
+    FM_EP_PARAM_SPECS,
+    build_fm_ep_vced,
+    is_fm_ep_param,
+)
 from kurzweil_control.cloning.isolate import MidiProbeStimulus, load_audio
 from kurzweil_control.cloning.loop import CloningSession
+from kurzweil_control.cloning.metrics import compute_fast_loss
 from kurzweil_control.cloning.optimizer import ParameterSpec
 from kurzweil_control.config import AppConfig, load_config
 from kurzweil_control.midi.player import MidiEvent, MidiPlayer, parse_note
@@ -224,10 +231,10 @@ def _validate_volatile_nrpn(
 
 
 def _validate_clone_param_key(key: str, *, layer: int = 1) -> None:
-    """Validate parameter keys accepted by MCP tone-cloning tools (CC/program_id/volatile NRPN only)."""
+    """Validate parameter keys accepted by MCP tone-cloning tools (CC/fm_*/program_id/volatile NRPN only)."""
     clean = key.strip()
     lower = clean.lower()
-    if lower == "program_id" or lower in FRIENDLY_CC_MAP:
+    if lower == "program_id" or lower in FRIENDLY_CC_MAP or is_fm_ep_param(lower):
         return
     if lower.startswith("cc:"):
         cc_num = int(lower.split(":", 1)[1], 0)
@@ -331,6 +338,8 @@ def _play_stimulus_and_record(
     stimulus: MidiProbeStimulus,
     *,
     channel: int = 0,
+    capture_session: PersistentCaptureSession | None = None,
+    max_tail_s: float | None = None,
 ) -> np.ndarray:
     player = MidiPlayer(adapter.transport)
 
@@ -352,7 +361,17 @@ def _play_stimulus_and_record(
                 panic_on_exit=True,
             )
 
-    captured = engine.record_with_midi(_trigger, hold_s=stimulus.duration_s)
+    if capture_session is not None:
+        adapter.send_cc(channel, 120, 0)
+        captured = capture_session.record_event(
+            _trigger,
+            hold_s=stimulus.duration_s,
+            max_tail_s=1.4 if max_tail_s is None else max_tail_s,
+        )
+    elif max_tail_s is not None:
+        captured = engine.record_with_midi(_trigger, hold_s=stimulus.duration_s, max_tail_s=max_tail_s)
+    else:
+        captured = engine.record_with_midi(_trigger, hold_s=stimulus.duration_s)
     return captured.to_stereo()
 
 
@@ -756,19 +775,29 @@ def kurzweil_scratch_save_as(
     object_type: Literal["program", "multi", "fx_chain", "keymap", "song"],
     name: str,
     slot: int | None = None,
+    first_empty_user: bool = False,
+    channel: int | None = None,
+    verify: bool = True,
+    select_after_save: bool = True,
     allow_overwrite_id: int | None = None,
     midi_port: str | None = None,
     sysex_id: int | None = None,
 ) -> dict[str, Any]:
     """Save active Edit Buffer object to a verified-empty scratch/User slot (>= 4096).
 
-    Strictly enforced by SafetyGuard: refuses Factory IDs (< 4096) unconditionally and refuses
-    occupied User slots (or unprobeable types like keymap/song) unless allow_overwrite_id
-    explicitly matches slot.
+    For Programs, uses verified `commit_edit_buffer_program` (cmd=0x02, flag=0x11 on PC4 OS 4.46),
+    auto-detects the keyboard's active channel when omitted, verifies Flash persistence via
+    readback, and selects the newly saved Program so it appears directly on the keyboard screen.
     """
+    if channel is not None:
+        _check_int_range(channel, "channel", 0, 15)
     cfg = load_config()
     otype = _validate_object_type(object_type)
+    verified_name = name
+    eff_ch: int | None = None
     with _open_adapter(midi_port, sysex_id=sysex_id, config=cfg) as adapter:
+        if otype == "program":
+            eff_ch = adapter.resolve_active_channel(channel)
         if slot is None:
             if otype not in _PROBEABLE_OBJECT_TYPES:
                 raise SafetyViolationError(
@@ -776,28 +805,58 @@ def kurzweil_scratch_save_as(
                     f"(occupancy probing is only supported for {sorted(_PROBEABLE_OBJECT_TYPES)}). "
                     "Pass an explicit slot >= 4096 with allow_overwrite_id=<slot>."
                 )
-            occupied: set[int] = set()
-            for candidate in range(adapter.safety.scratch_id_min, adapter.safety.scratch_id_max + 1):
-                if adapter.is_slot_empty(otype, candidate):
-                    break
-                occupied.add(candidate)
-            target_slot = adapter.safety.allocate_scratch_slot(
-                occupied_ids=occupied, object_type=otype
-            )
-            try:
-                adapter.save_object_as(otype, target_slot, name, allow_overwrite_id=allow_overwrite_id)
-            finally:
-                adapter.safety.release_scratch_slot(target_slot, object_type=otype)
+            if first_empty_user:
+                target_slot = adapter.find_first_empty_user_slot(otype)
+                if otype == "program":
+                    assert eff_ch is not None
+                    adapter.commit_edit_buffer_program(
+                        target_slot, name, channel=eff_ch, allow_overwrite_id=allow_overwrite_id
+                    )
+                else:
+                    adapter.save_object_as(otype, target_slot, name, allow_overwrite_id=allow_overwrite_id)
+            else:
+                occupied: set[int] = set()
+                for candidate in range(adapter.safety.scratch_id_min, adapter.safety.scratch_id_max + 1):
+                    if adapter.is_slot_empty(otype, candidate):
+                        break
+                    occupied.add(candidate)
+                target_slot = adapter.safety.allocate_scratch_slot(
+                    occupied_ids=occupied, object_type=otype
+                )
+                try:
+                    if otype == "program":
+                        assert eff_ch is not None
+                        adapter.commit_edit_buffer_program(
+                            target_slot, name, channel=eff_ch, allow_overwrite_id=allow_overwrite_id
+                        )
+                    else:
+                        adapter.save_object_as(otype, target_slot, name, allow_overwrite_id=allow_overwrite_id)
+                finally:
+                    adapter.safety.release_scratch_slot(target_slot, object_type=otype)
         else:
             _ensure_slot_checked(adapter, otype, slot, allow_overwrite_id=allow_overwrite_id)
             target_slot = slot
-            adapter.save_object_as(otype, target_slot, name, allow_overwrite_id=allow_overwrite_id)
+            if otype == "program":
+                assert eff_ch is not None
+                adapter.commit_edit_buffer_program(
+                    target_slot, name, channel=eff_ch, allow_overwrite_id=allow_overwrite_id
+                )
+            else:
+                adapter.save_object_as(otype, target_slot, name, allow_overwrite_id=allow_overwrite_id)
+
+        if verify and otype in _PROBEABLE_OBJECT_TYPES:
+            verified_name = adapter.verify_saved_object(otype, target_slot, settle_s=0.35)
+        if select_after_save and otype == "program" and eff_ch is not None:
+            adapter.select_program(target_slot, channel=eff_ch, use_native_sysex=True)
 
     return {
         "saved": True,
+        "verified": bool(verify and otype in _PROBEABLE_OBJECT_TYPES),
+        "selected": bool(select_after_save and otype == "program"),
+        "channel": eff_ch,
         "object_type": otype,
         "slot": target_slot,
-        "name": name,
+        "name": verified_name or name,
     }
 
 
@@ -977,15 +1036,19 @@ def kurzweil_clone_start(
     end: str | float | None = None,
     instrument: str = "synth",
     separate_backend: Literal["none", "auto", "roformer", "htdemucs_6s"] = "none",
+    auto_slice_event: bool = True,
+    max_probe_s: float = 1.8,
     sample_rate: int = 48000,
     audio_device: str | None = None,
     input_channels: str | list[int] | None = None,
 ) -> dict[str, Any]:
     """Initialize a closed-loop tone cloning session from a song excerpt or isolated sample.
 
+    Automatically slices the cleanest single chord/note event when `auto_slice_event=True`.
     Returns session_dir, target_wav_path, extracted MIDI stimulus, and full TimbreProfile JSON.
     """
     _check_int_range(sample_rate, "sample_rate", MIN_MCP_SAMPLE_RATE_HZ, MAX_MCP_SAMPLE_RATE_HZ)
+    _check_finite_range(max_probe_s, "max_probe_s", 0.1, 10.0)
     cfg = load_config()
     dev, chans = _resolve_audio_settings(cfg, audio_device=audio_device, input_channels=input_channels)
     src = _resolve_mcp_path(audio_file, must_exist=True)
@@ -1008,6 +1071,8 @@ def kurzweil_clone_start(
         sample_rate=sample_rate,
         audio_device=dev,
         input_channels=chans,
+        auto_slice_event=auto_slice_event,
+        max_probe_s=max_probe_s,
     )
     return {
         "session_dir": str(session.root.resolve()),
@@ -1023,7 +1088,7 @@ def kurzweil_clone_start(
 def kurzweil_clone_iterate(
     session_dir: str,
     params: dict[str, float | int] | None = None,
-    channel: int = 0,
+    channel: int | None = None,
     layer: int = 1,
     label: str = "",
     audio_device: str | None = None,
@@ -1033,10 +1098,12 @@ def kurzweil_clone_iterate(
 ) -> dict[str, Any]:
     """Apply live Edit Buffer parameter updates on PC4, capture audio, and generate multimodal artifacts.
 
+    Auto-detects the keyboard's active channel when `channel` is omitted.
     Returns exact file paths to iter_k_ab.wav, iter_k_compare.png, iter_k_metrics.json, and iter_k_pc4.wav
     so the AI assistant can inspect them directly via read_file.
     """
-    _check_int_range(channel, "channel", 0, 15)
+    if channel is not None:
+        _check_int_range(channel, "channel", 0, 15)
     _check_int_range(layer, "layer", 1, 32)
     cfg = load_config()
     sdir = _resolve_mcp_path(session_dir, must_exist=False, is_dir=True)
@@ -1057,10 +1124,11 @@ def kurzweil_clone_iterate(
     engine = _create_capture_engine(dev, chans, session.config.sample_rate)
 
     with _open_adapter(midi_port, sysex_id=sysex_id, config=cfg) as adapter:
+        eff_ch = adapter.resolve_active_channel(channel)
+
         def _apply_and_record(pdict: dict[str, Any], stim: MidiProbeStimulus) -> np.ndarray:
-            for k, v in pdict.items():
-                apply_param_to_adapter(adapter, k, v, channel=channel, layer=layer)
-            return _play_stimulus_and_record(adapter, engine, stim, channel=channel)
+            apply_params_to_adapter(adapter, pdict, channel=eff_ch, layer=layer)
+            return _play_stimulus_and_record(adapter, engine, stim, channel=eff_ch)
 
         record, report = session.run_single_iteration(edits, _apply_and_record, label=label)
 
@@ -1120,22 +1188,28 @@ def kurzweil_clone_compare(
 def kurzweil_clone_optimize(
     session_dir: str,
     param_specs: list[dict[str, Any]],
-    method: Literal["powell", "nelder_mead", "coordinate", "optuna"] = "powell",
+    method: Literal["auto", "powell", "nelder_mead", "coordinate", "adaptive_coordinate", "optuna"] = "auto",
     max_trials: int = 20,
-    channel: int = 0,
+    fast_tail_s: float = 1.2,
+    prune_dead_knobs: bool = True,
+    patience: int = 6,
+    channel: int | None = None,
     layer: int = 1,
     audio_device: str | None = None,
     input_channels: str | list[int] | None = None,
     midi_port: str | None = None,
     sysex_id: int | None = None,
 ) -> dict[str, Any]:
-    """Run automated derivative-free optimization (Powell/Nelder-Mead/Coordinate/Optuna) on live PC4 audio.
+    """Run fast derivative-free optimization with persistent CoreAudio capture and cached fast loss.
 
     Each item in param_specs should have: {name, min_val, max_val, initial, integer (optional)}.
-    Returns best parameters, similarity score, and exact paths to the winning iteration's multimodal artifacts.
+    Auto-detects the keyboard's active channel when `channel` is omitted.
+    Returns best parameters, similarity score, pruned knobs, and exact paths to winning artifacts.
     """
     _check_int_range(max_trials, "max_trials", 1, MAX_MCP_TRIALS)
-    _check_int_range(channel, "channel", 0, 15)
+    _check_finite_range(fast_tail_s, "fast_tail_s", 0.2, 6.0)
+    if channel is not None:
+        _check_int_range(channel, "channel", 0, 15)
     _check_int_range(layer, "layer", 1, 32)
     if not param_specs or len(param_specs) > MAX_MCP_PARAM_SPECS:
         raise ValueError(
@@ -1156,14 +1230,28 @@ def kurzweil_clone_optimize(
     engine = _create_capture_engine(dev, chans, session.config.sample_rate)
 
     with _open_adapter(midi_port, sysex_id=sysex_id, config=cfg) as adapter:
-        def _apply_and_record(pdict: dict[str, float], stim: MidiProbeStimulus) -> np.ndarray:
-            for k, v in pdict.items():
-                apply_param_to_adapter(adapter, k, v, channel=channel, layer=layer)
-            return _play_stimulus_and_record(adapter, engine, stim, channel=channel)
+        eff_ch = adapter.resolve_active_channel(channel)
+        with _open_capture_session(engine) as cap_sess:
+            def _apply_and_record(pdict: dict[str, float], stim: MidiProbeStimulus) -> np.ndarray:
+                apply_params_to_adapter(adapter, pdict, channel=eff_ch, layer=layer)
+                return _play_stimulus_and_record(
+                    adapter,
+                    engine,
+                    stim,
+                    channel=eff_ch,
+                    capture_session=cap_sess,
+                    max_tail_s=fast_tail_s,
+                )
 
-        opt_res = session.optimize_parameters(
-            specs, _apply_and_record, method=method, max_trials=max_trials
-        )
+            opt_res = session.optimize_parameters(
+                specs,
+                _apply_and_record,
+                method=method,
+                max_trials=max_trials,
+                prune_dead_knobs=prune_dead_knobs,
+                patience=patience,
+            )
+        apply_params_to_adapter(adapter, opt_res.best_params, channel=eff_ch, layer=layer)
 
     best_iter = session.best_iteration()
     return {
@@ -1173,10 +1261,225 @@ def kurzweil_clone_optimize(
         "best_params": opt_res.best_params,
         "best_loss": opt_res.best_loss,
         "best_similarity_score": opt_res.best_similarity_score,
+        "pruned_params": opt_res.pruned_params,
+        "stopped_early": opt_res.stopped_early,
         "pc4_wav": best_iter.artifacts.pc4_wav if best_iter else None,
         "ab_wav": best_iter.artifacts.ab_wav if best_iter else None,
         "compare_png": best_iter.artifacts.compare_png if best_iter else None,
         "metrics_json": best_iter.artifacts.metrics_json if best_iter else None,
+    }
+
+
+@mcp.tool()
+def kurzweil_clone_auto(
+    audio_file: str,
+    session_dir: str | None = None,
+    start: str | float | None = None,
+    end: str | float | None = None,
+    instrument: str = "ep",
+    separate_backend: Literal["none", "auto", "roformer", "htdemucs_6s"] = "none",
+    programs: list[int] | None = None,
+    include_dx7_ep: bool = False,
+    method: Literal["auto", "powell", "nelder_mead", "coordinate", "adaptive_coordinate", "optuna"] = "auto",
+    max_trials: int = 15,
+    fast_tail_s: float = 1.2,
+    max_probe_s: float = 1.6,
+    verify: bool = True,
+    save_name: str | None = None,
+    save_slot: int | None = None,
+    allow_overwrite_id: int | None = None,
+    channel: int | None = None,
+    layer: int = 1,
+    sample_rate: int = 48000,
+    audio_device: str | None = None,
+    input_channels: str | list[int] | None = None,
+    midi_port: str | None = None,
+    sysex_id: int | None = None,
+) -> dict[str, Any]:
+    """One-shot fast closed-loop cloning pipeline (single process, persistent audio stream, verified save).
+
+    Runs Stage 0 single-event auto-slice -> Phase A fast audition (PC4 programs + optional DX7 6-op FM EP
+    template) -> Phase C sensitivity-screened optimization -> Phase D register/velocity verify ->
+    optional verified Flash save + auto-select on the keyboard.
+    """
+    _check_int_range(max_trials, "max_trials", 1, MAX_MCP_TRIALS)
+    _check_int_range(sample_rate, "sample_rate", MIN_MCP_SAMPLE_RATE_HZ, MAX_MCP_SAMPLE_RATE_HZ)
+    _check_finite_range(fast_tail_s, "fast_tail_s", 0.2, 6.0)
+    _check_finite_range(max_probe_s, "max_probe_s", 0.2, 6.0)
+    if channel is not None:
+        _check_int_range(channel, "channel", 0, 15)
+    _check_int_range(layer, "layer", 1, 32)
+
+    cfg = load_config()
+    dev, chans = _resolve_audio_settings(cfg, audio_device=audio_device, input_channels=input_channels)
+    src = _resolve_mcp_path(audio_file, must_exist=True)
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]", "_", src.stem) or "session"
+    sdir = _resolve_mcp_path(
+        session_dir if session_dir else Path("sessions") / f"{safe_stem}_auto_{int(time.time())}",
+        must_exist=False,
+        is_dir=True,
+    )
+    t_start = time.perf_counter()
+    session = CloningSession.create(
+        sdir,
+        src,
+        start_s=parse_time_seconds(start),
+        end_s=parse_time_seconds(end),
+        separate_backend=separate_backend,
+        target_instrument=instrument,
+        sample_rate=sample_rate,
+        audio_device=dev,
+        input_channels=chans,
+        auto_slice_event=True,
+        max_probe_s=max_probe_s,
+    )
+    engine = _create_capture_engine(dev, chans, session.config.sample_rate)
+    saved_info: dict[str, Any] | None = None
+
+    with _open_adapter(midi_port, sysex_id=sysex_id, config=cfg) as adapter:
+        eff_ch = adapter.resolve_active_channel(channel)
+        player = MidiPlayer(adapter.transport)
+
+        with _open_capture_session(engine) as cap_sess:
+            audition_res = None
+            best_source: Literal["program", "dx7_fm_ep"] = "program"
+            best_prog_id: int | None = None
+            best_seed_sim = -1.0
+
+            if programs:
+                candidates = [(int(pid), f"Program_{int(pid)}") for pid in programs]
+
+                def _sel_rec(pid: int, stim: MidiProbeStimulus) -> np.ndarray:
+                    adapter.select_program(pid, channel=eff_ch, use_native_sysex=True)
+                    return _play_stimulus_and_record(
+                        adapter, engine, stim, channel=eff_ch, capture_session=cap_sess, max_tail_s=fast_tail_s
+                    )
+
+                audition_res = session.audition_factory_programs(
+                    candidates, _sel_rec, generate_all_artifacts=False
+                )
+                if audition_res.best_program_id is not None:
+                    best_prog_id = audition_res.best_program_id
+                    best_seed_sim = audition_res.best_similarity_score
+
+            if include_dx7_ep:
+                pre_eb_name: str | None = None
+                try:
+                    pre_eb_name = adapter.read_edit_buffer(channel=eff_ch).name
+                except Exception:
+                    pre_eb_name = None
+
+                dx7_name = (save_name or "CLONE FMEP")[:10]
+                vced = build_fm_ep_vced(name=dx7_name, channel=eff_ch)
+                adapter.send_dx7_sysex(vced)
+                time.sleep(0.05)
+
+                dx7_accepted = True
+                try:
+                    post_eb = adapter.read_edit_buffer(channel=eff_ch)
+                    if pre_eb_name is not None and post_eb.name == pre_eb_name and post_eb.name != dx7_name.strip():
+                        dx7_accepted = False
+                except Exception:
+                    pass
+
+                if dx7_accepted:
+                    dx7_audio = _play_stimulus_and_record(
+                        adapter, engine, session.config.stimulus, channel=eff_ch, capture_session=cap_sess, max_tail_s=fast_tail_s
+                    )
+                    _, dx7_sim, _ = compute_fast_loss(
+                        session.precomputed_target, dx7_audio, session.config.sample_rate
+                    )
+                    if dx7_sim > best_seed_sim:
+                        best_source = "dx7_fm_ep"
+                        best_seed_sim = dx7_sim
+                        best_prog_id = None
+                    elif best_prog_id is not None:
+                        adapter.select_program(best_prog_id, channel=eff_ch, use_native_sysex=True)
+                elif best_prog_id is not None:
+                    adapter.select_program(best_prog_id, channel=eff_ch, use_native_sysex=True)
+
+            if best_source == "dx7_fm_ep":
+                specs = list(FM_EP_PARAM_SPECS)
+            else:
+                specs = [
+                    ParameterSpec(name="cutoff", min_val=20.0, max_val=120.0, initial=76.0, integer=True),
+                    ParameterSpec(name="resonance", min_val=10.0, max_val=100.0, initial=55.0, integer=True),
+                    ParameterSpec(name="release", min_val=20.0, max_val=120.0, initial=80.0, integer=True),
+                    ParameterSpec(name="reverb_mix", min_val=15.0, max_val=125.0, initial=85.0, integer=True),
+                    ParameterSpec(name="chorus_mix", min_val=10.0, max_val=115.0, initial=70.0, integer=True),
+                ]
+
+            if best_source == "program" and best_prog_id is not None:
+                adapter.select_program(best_prog_id, channel=eff_ch, use_native_sysex=True)
+
+            def _opt_rec(pdict: dict[str, float], stim: MidiProbeStimulus) -> np.ndarray:
+                apply_params_to_adapter(
+                    adapter, pdict, channel=eff_ch, layer=layer, fm_patch_name=(save_name or "CLONE FMEP")
+                )
+                return _play_stimulus_and_record(
+                    adapter, engine, stim, channel=eff_ch, capture_session=cap_sess, max_tail_s=fast_tail_s
+                )
+
+            opt_res = session.optimize_parameters(
+                specs, _opt_rec, method=method, max_trials=max_trials, prune_dead_knobs=True, patience=6
+            )
+            apply_params_to_adapter(
+                adapter, opt_res.best_params, channel=eff_ch, layer=layer, fm_patch_name=(save_name or "CLONE FMEP")
+            )
+
+            verify_res = None
+            if verify:
+                def _play_cell(midi_note: int, vel: int, dur: float) -> np.ndarray:
+                    def _trig() -> None:
+                        player.play_note(midi_note, velocity=vel, duration_s=dur, channel=eff_ch)
+
+                    if cap_sess is not None:
+                        adapter.send_cc(eff_ch, 120, 0)
+                        cap = cap_sess.record_event(_trig, hold_s=dur, max_tail_s=0.9)
+                    else:
+                        cap = engine.record_with_midi(_trig, hold_s=dur)
+                    return cap.to_stereo()
+
+                verify_res = session.verify_register_velocity(
+                    _play_cell, notes=(48, 60, 72), velocities=(55, 110), duration_s=0.55
+                )
+
+        if save_name:
+            saved_slot, verified_name, used_ch = adapter.save_program_to_user_slot(
+                save_slot,
+                save_name,
+                channel=eff_ch,
+                allow_overwrite_id=allow_overwrite_id,
+                select_after_save=True,
+                verify=True,
+            )
+            saved_info = {
+                "slot": saved_slot,
+                "name": verified_name,
+                "channel": used_ch,
+                "verified": True,
+                "selected": True,
+            }
+
+    best_iter = session.best_iteration()
+    return {
+        "session_dir": str(session.root.resolve()),
+        "elapsed_s": round(time.perf_counter() - t_start, 2),
+        "best_source": best_source,
+        "best_program_id": best_prog_id,
+        "method": opt_res.method,
+        "num_trials": opt_res.num_trials,
+        "pruned_params": opt_res.pruned_params,
+        "stopped_early": opt_res.stopped_early,
+        "best_params": opt_res.best_params,
+        "best_loss": opt_res.best_loss,
+        "best_similarity_score": opt_res.best_similarity_score,
+        "pc4_wav": best_iter.artifacts.pc4_wav if best_iter else None,
+        "ab_wav": best_iter.artifacts.ab_wav if best_iter else None,
+        "compare_png": best_iter.artifacts.compare_png if best_iter else None,
+        "metrics_json": best_iter.artifacts.metrics_json if best_iter else None,
+        "verification": verify_res.model_dump(mode="json") if verify_res else None,
+        "saved_program": saved_info,
     }
 
 

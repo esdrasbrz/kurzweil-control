@@ -3,13 +3,25 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 import librosa
 import numpy as np
 from pydantic import BaseModel, Field
 
-from kurzweil_control.audio.align import align_to_reference, ensure_stereo, to_mono
-from kurzweil_control.cloning.features import TimbreProfile, extract_timbre_profile
+from kurzweil_control.audio.align import (
+    AlignmentResult,
+    align_to_reference,
+    detect_onset,
+    ensure_stereo,
+    to_mono,
+)
+from kurzweil_control.cloning.features import (
+    StereoFXFeatures,
+    TimbreProfile,
+    extract_stereo_and_fx_fast,
+    extract_timbre_profile,
+)
 
 _EPS = 1e-7
 DEFAULT_MR_STFT_SIZES: tuple[int, ...] = (256, 512, 1024, 2048, 4096)
@@ -41,6 +53,246 @@ class ComparisonReport(BaseModel):
     diagnostics: list[str] = Field(default_factory=list)
     alignment_lag_ms: float = 0.0
     loudness_gain_db: float = 0.0
+
+
+@dataclass
+class PrecomputedTarget:
+    """Cached target audio representations & features to avoid recomputing static target DSP per trial."""
+
+    target_stereo: np.ndarray
+    target_trimmed: np.ndarray
+    sample_rate: int
+    hold_s: float | None
+    fft_sizes: tuple[int, ...]
+    mid_stfts: dict[int, tuple[np.ndarray, float]]
+    side_stfts: dict[int, tuple[np.ndarray, float]]
+    log_mel: np.ndarray | None
+    mfcc_mean: np.ndarray | None
+    rms_db: np.ndarray | None
+    centroid: np.ndarray | None
+    stereo_fx: StereoFXFeatures
+    profile: TimbreProfile | None = None
+
+
+def precompute_target(
+    target: np.ndarray,
+    sr: int,
+    *,
+    hold_s: float | None = None,
+    fft_sizes: Sequence[int] = DEFAULT_MR_STFT_SIZES,
+    pre_onset_ms: float = 10.0,
+    include_full_profile: bool = True,
+) -> PrecomputedTarget:
+    """Precompute target STFTs, Log-Mel, MFCC, envelope/centroid trajectories, and TimbreProfile once."""
+    t_stereo = ensure_stereo(target)
+    t_onset = detect_onset(t_stereo, sr)
+    pre_samples = max(0, int(round(sr * pre_onset_ms / 1000.0)))
+    t_start = max(0, t_onset.onset_sample - pre_samples)
+    t_trim = t_stereo[t_start:].astype(np.float32, copy=False)
+
+    sizes = tuple(int(s) for s in fft_sizes)
+    t_mid = (0.5 * (t_trim[:, 0] + t_trim[:, 1])).astype(np.float32)
+    t_side = (0.5 * (t_trim[:, 0] - t_trim[:, 1])).astype(np.float32)
+    n = t_mid.size
+
+    mid_stfts: dict[int, tuple[np.ndarray, float]] = {}
+    side_stfts: dict[int, tuple[np.ndarray, float]] = {}
+    if n >= 64:
+        for n_fft in sizes:
+            if n_fft > n:
+                continue
+            hop = max(1, n_fft // 4)
+            sm = np.abs(librosa.stft(t_mid, n_fft=n_fft, hop_length=hop))
+            ss = np.abs(librosa.stft(t_side, n_fft=n_fft, hop_length=hop))
+            mid_stfts[n_fft] = (sm, float(np.linalg.norm(sm)))
+            side_stfts[n_fft] = (ss, float(np.linalg.norm(ss)))
+
+    t_mono = to_mono(t_trim).astype(np.float32)
+    log_mel: np.ndarray | None = None
+    mfcc_mean: np.ndarray | None = None
+    rms_db: np.ndarray | None = None
+    centroid: np.ndarray | None = None
+
+    if n >= 512:
+        fmax = min(16000.0, 0.49 * sr)
+        n_fft = min(2048, max(256, 1 << int(np.floor(np.log2(n)))))
+        hop = max(64, n_fft // 4)
+        n_mels = min(128, max(24, n_fft // 16))
+        mel_t = librosa.feature.melspectrogram(
+            y=t_mono, sr=sr, n_fft=n_fft, hop_length=hop, n_mels=n_mels, fmin=20.0, fmax=fmax
+        )
+        log_mel = librosa.power_to_db(mel_t + 1e-10, ref=float(np.max(mel_t)) + 1e-10, top_db=80.0)
+        mfcc_t = librosa.feature.mfcc(S=log_mel, n_mfcc=20)[1:]
+        mfcc_mean = np.mean(mfcc_t, axis=1)
+
+        frame_len = min(1024, n_fft)
+        rms_t = librosa.feature.rms(y=t_mono, frame_length=frame_len, hop_length=hop)[0]
+        rms_db = 20.0 * np.log10(np.maximum(rms_t, 1e-5) / (float(np.max(rms_t)) + 1e-5))
+        centroid = librosa.feature.spectral_centroid(y=t_mono, sr=sr, n_fft=n_fft, hop_length=hop)[0]
+
+    profile = extract_timbre_profile(t_trim, sr, hold_s=hold_s) if include_full_profile else None
+    stereo_fx = (
+        profile.stereo_fx
+        if profile is not None
+        else extract_stereo_and_fx_fast(t_trim, sr, hold_s=hold_s)
+    )
+    return PrecomputedTarget(
+        target_stereo=t_stereo,
+        target_trimmed=t_trim,
+        sample_rate=sr,
+        hold_s=hold_s,
+        fft_sizes=sizes,
+        mid_stfts=mid_stfts,
+        side_stfts=side_stfts,
+        log_mel=log_mel,
+        mfcc_mean=mfcc_mean,
+        rms_db=rms_db,
+        centroid=centroid,
+        stereo_fx=stereo_fx,
+        profile=profile,
+    )
+
+
+def _compute_mr_stft_loss_cached(
+    cached_stfts: dict[int, tuple[np.ndarray, float]],
+    candidate_1d: np.ndarray,
+    *,
+    fft_sizes: Sequence[int] = DEFAULT_MR_STFT_SIZES,
+) -> float:
+    """Compute Multi-Resolution STFT loss against precomputed target STFT magnitude matrices."""
+    n = candidate_1d.size
+    if n < 64:
+        return 0.0
+    c = candidate_1d.astype(np.float32, copy=False)
+    losses: list[float] = []
+    for n_fft in fft_sizes:
+        entry = cached_stfts.get(n_fft)
+        if entry is None or n_fft > n:
+            continue
+        st, t_norm = entry
+        hop = max(1, n_fft // 4)
+        sc = np.abs(librosa.stft(c, n_fft=n_fft, hop_length=hop))
+        if sc.shape != st.shape:
+            min_t = min(sc.shape[1], st.shape[1])
+            st_use = st[:, :min_t]
+            sc_use = sc[:, :min_t]
+            t_norm_use = float(np.linalg.norm(st_use))
+        else:
+            st_use = st
+            sc_use = sc
+            t_norm_use = t_norm
+        spec_conv = float(np.linalg.norm(st_use - sc_use) / (t_norm_use + _EPS))
+        log_mag_l1 = float(np.mean(np.abs(np.log(st_use + _EPS) - np.log(sc_use + _EPS))))
+        losses.append(spec_conv + 0.25 * log_mag_l1)
+    return float(np.mean(losses)) if losses else 0.0
+
+
+def compute_fast_loss(
+    precomputed: PrecomputedTarget,
+    candidate: np.ndarray,
+    sr: int,
+    *,
+    max_lag_ms: float = 30.0,
+) -> tuple[float, float, AlignmentResult]:
+    """Compute exact composite loss & similarity in <80 ms by reusing cached target DSP and skipping pYIN/HPSS."""
+    aligned = align_to_reference(
+        precomputed.target_stereo,
+        candidate,
+        sr,
+        max_lag_ms=max_lag_ms,
+        normalize_loudness=True,
+    )
+    t_stereo = aligned.target
+    c_stereo = aligned.candidate
+    can_reuse_cache = (
+        sr == precomputed.sample_rate
+        and t_stereo.shape[0] == precomputed.target_trimmed.shape[0]
+    )
+
+    c_mid = (0.5 * (c_stereo[:, 0] + c_stereo[:, 1])).astype(np.float32)
+    c_side = (0.5 * (c_stereo[:, 0] - c_stereo[:, 1])).astype(np.float32)
+
+    if can_reuse_cache and precomputed.mid_stfts:
+        mr_mid = _compute_mr_stft_loss_cached(
+            precomputed.mid_stfts, c_mid, fft_sizes=precomputed.fft_sizes
+        )
+        mr_side = _compute_mr_stft_loss_cached(
+            precomputed.side_stfts, c_side, fft_sizes=precomputed.fft_sizes
+        )
+    else:
+        t_mid = (0.5 * (t_stereo[:, 0] + t_stereo[:, 1])).astype(np.float32)
+        t_side = (0.5 * (t_stereo[:, 0] - t_stereo[:, 1])).astype(np.float32)
+        mr_mid = compute_mr_stft_loss(t_mid, c_mid, fft_sizes=precomputed.fft_sizes)
+        mr_side = compute_mr_stft_loss(t_side, c_side, fft_sizes=precomputed.fft_sizes)
+    mr_total = 0.80 * mr_mid + 0.20 * mr_side
+
+    c_mono = to_mono(c_stereo).astype(np.float32)
+    n = min(t_stereo.shape[0], c_mono.size)
+    if (
+        can_reuse_cache
+        and n >= 512
+        and precomputed.log_mel is not None
+        and precomputed.mfcc_mean is not None
+        and precomputed.rms_db is not None
+        and precomputed.centroid is not None
+    ):
+        fmax = min(16000.0, 0.49 * sr)
+        n_fft = min(2048, max(256, 1 << int(np.floor(np.log2(n)))))
+        hop = max(64, n_fft // 4)
+        n_mels = min(128, max(24, n_fft // 16))
+
+        mel_c = librosa.feature.melspectrogram(
+            y=c_mono[:n], sr=sr, n_fft=n_fft, hop_length=hop, n_mels=n_mels, fmin=20.0, fmax=fmax
+        )
+        log_c = librosa.power_to_db(mel_c + 1e-10, ref=float(np.max(mel_c)) + 1e-10, top_db=80.0)
+        m_frames = min(log_c.shape[1], precomputed.log_mel.shape[1])
+        log_mel_l1 = float(np.mean(np.abs(precomputed.log_mel[:, :m_frames] - log_c[:, :m_frames])) / 20.0)
+
+        mfcc_c = librosa.feature.mfcc(S=log_c, n_mfcc=20)[1:]
+        vc = np.mean(mfcc_c, axis=1)
+        vt = precomputed.mfcc_mean
+        denom = float(np.linalg.norm(vt) * np.linalg.norm(vc))
+        mfcc_cos = 0.0 if denom <= _EPS else float(np.clip(1.0 - float(np.dot(vt, vc) / denom), 0.0, 2.0))
+
+        frame_len = min(1024, n_fft)
+        rms_c = librosa.feature.rms(y=c_mono[:n], frame_length=frame_len, hop_length=hop)[0]
+        db_c = 20.0 * np.log10(np.maximum(rms_c, 1e-5) / (float(np.max(rms_c)) + 1e-5))
+        r_len = min(db_c.size, precomputed.rms_db.size)
+        db_t = precomputed.rms_db[:r_len]
+        db_c = db_c[:r_len]
+        adsr_l1 = float(np.mean(np.abs(db_t - db_c)) / 20.0)
+
+        cent_c = librosa.feature.spectral_centroid(y=c_mono[:n], sr=sr, n_fft=n_fft, hop_length=hop)[0][:r_len]
+        cent_t = precomputed.centroid[:r_len]
+        active = (db_t > -35.0) | (db_c > -35.0)
+        if np.any(active):
+            centroid_l1 = float(
+                np.mean(np.abs(np.log2(np.maximum(cent_t[active], 40.0) / np.maximum(cent_c[active], 40.0))))
+            )
+        else:
+            centroid_l1 = 0.0
+    else:
+        t_mono = to_mono(t_stereo)
+        log_mel_l1, mfcc_cos = _compute_log_mel_and_mfcc(t_mono, c_mono, sr)
+        adsr_l1, centroid_l1 = _compute_trajectory_losses(t_mono, c_mono, sr)
+
+    t_fx = precomputed.stereo_fx
+    c_fx = extract_stereo_and_fx_fast(c_stereo, sr, hold_s=precomputed.hold_s)
+    width_diff = abs(t_fx.stereo_width - c_fx.stereo_width)
+    icc_diff = abs(t_fx.icc_mean - c_fx.icc_mean)
+    rt60_diff = min(2.0, abs(t_fx.reverb_rt60_s - c_fx.reverb_rt60_s)) / 2.0
+    stereo_fx_penalty = float(0.45 * width_diff + 0.25 * icc_diff + 0.30 * rt60_diff)
+
+    composite = float(
+        0.34 * mr_total
+        + 0.22 * log_mel_l1
+        + 0.12 * mfcc_cos
+        + 0.14 * adsr_l1
+        + 0.10 * centroid_l1
+        + 0.08 * stereo_fx_penalty
+    )
+    similarity = float(np.clip(100.0 * np.exp(-0.85 * composite), 0.0, 100.0))
+    return round(composite, 4), round(similarity, 2), aligned
 
 
 def compute_mr_stft_loss(
@@ -268,6 +520,7 @@ def compare_audio(
     max_lag_ms: float = 30.0,
     hold_s: float | None = None,
     fft_sizes: Sequence[int] = DEFAULT_MR_STFT_SIZES,
+    precomputed_target: PrecomputedTarget | None = None,
 ) -> ComparisonReport:
     """Compare target and PC4 candidate stereo audio and return quantitative losses + synthesis diagnostics."""
     if align:
@@ -285,13 +538,24 @@ def compare_audio(
         lag_ms = 0.0
         gain_db = 0.0
 
-    t_mid = 0.5 * (t_stereo[:, 0] + t_stereo[:, 1])
+    can_reuse = (
+        precomputed_target is not None
+        and sr == precomputed_target.sample_rate
+        and t_stereo.shape[0] == precomputed_target.target_trimmed.shape[0]
+        and tuple(int(s) for s in fft_sizes) == precomputed_target.fft_sizes
+    )
+
     c_mid = 0.5 * (c_stereo[:, 0] + c_stereo[:, 1])
-    t_side = 0.5 * (t_stereo[:, 0] - t_stereo[:, 1])
     c_side = 0.5 * (c_stereo[:, 0] - c_stereo[:, 1])
 
-    mr_mid = compute_mr_stft_loss(t_mid, c_mid, fft_sizes=fft_sizes)
-    mr_side = compute_mr_stft_loss(t_side, c_side, fft_sizes=fft_sizes)
+    if can_reuse and precomputed_target is not None and precomputed_target.mid_stfts:
+        mr_mid = _compute_mr_stft_loss_cached(precomputed_target.mid_stfts, c_mid, fft_sizes=fft_sizes)
+        mr_side = _compute_mr_stft_loss_cached(precomputed_target.side_stfts, c_side, fft_sizes=fft_sizes)
+    else:
+        t_mid = 0.5 * (t_stereo[:, 0] + t_stereo[:, 1])
+        t_side = 0.5 * (t_stereo[:, 0] - t_stereo[:, 1])
+        mr_mid = compute_mr_stft_loss(t_mid, c_mid, fft_sizes=fft_sizes)
+        mr_side = compute_mr_stft_loss(t_side, c_side, fft_sizes=fft_sizes)
     mr_total = 0.80 * mr_mid + 0.20 * mr_side
 
     t_mono = to_mono(t_stereo)
@@ -299,7 +563,10 @@ def compare_audio(
     log_mel_l1, mfcc_cos = _compute_log_mel_and_mfcc(t_mono, c_mono, sr)
     adsr_l1, centroid_l1 = _compute_trajectory_losses(t_mono, c_mono, sr)
 
-    t_prof = extract_timbre_profile(t_stereo, sr, hold_s=hold_s)
+    if can_reuse and precomputed_target is not None and precomputed_target.profile is not None:
+        t_prof = precomputed_target.profile
+    else:
+        t_prof = extract_timbre_profile(t_stereo, sr, hold_s=hold_s)
     c_prof = extract_timbre_profile(c_stereo, sr, hold_s=hold_s)
 
     width_diff = abs(t_prof.stereo_fx.stereo_width - c_prof.stereo_fx.stereo_width)

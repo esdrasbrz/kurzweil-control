@@ -260,16 +260,26 @@ def _extract_pitch_and_mod(mono: np.ndarray, sr: int, onset_sample: int) -> Pitc
     hop = 256
     fmin_hz = float(librosa.note_to_hz("C1"))
     fmax_hz = min(float(librosa.note_to_hz("C7")), 0.45 * sr)
-    min_pyin_frame = 4096 if sr >= 32000 else 2048
+    # Downsample 44.1/48kHz+ audio by 2x for pYIN (fmax <= 2093 Hz << 11 kHz Nyquist) for ~2.5x speedup
+    if sr >= 40000 and seg.size >= 4096:
+        pyin_sr = sr // 2
+        pyin_seg = signal.resample_poly(seg.astype(np.float32), 1, 2).astype(np.float32)
+        pyin_hop = 128
+        min_pyin_frame = 2048
+    else:
+        pyin_sr = sr
+        pyin_seg = seg.astype(np.float32)
+        pyin_hop = hop
+        min_pyin_frame = 4096 if sr >= 32000 else 2048
 
-    if seg.size >= min_pyin_frame:
+    if pyin_seg.size >= min_pyin_frame:
         f0, voiced_flag, _ = librosa.pyin(
-            seg.astype(np.float32),
+            pyin_seg,
             fmin=fmin_hz,
-            fmax=fmax_hz,
-            sr=sr,
+            fmax=min(fmax_hz, 0.45 * pyin_sr),
+            sr=pyin_sr,
             frame_length=min_pyin_frame,
-            hop_length=hop,
+            hop_length=pyin_hop,
         )
         valid_mask = np.isfinite(f0) & (voiced_flag if voiced_flag is not None else True)
         voiced_ratio = float(np.mean(valid_mask)) if f0.size else 0.0
@@ -285,14 +295,14 @@ def _extract_pitch_and_mod(mono: np.ndarray, sr: int, onset_sample: int) -> Pitc
         tuning_cents = float((exact_midi - midi_est) * 100.0)
 
         cents_contour = 1200.0 * np.log2(np.maximum(voiced_f0, _EPS) / f0_med)
-        n_att = max(1, min(cents_contour.size // 3, int(round(0.08 * sr / hop))))
+        n_att = max(1, min(cents_contour.size // 3, int(round(0.08 * pyin_sr / pyin_hop))))
         pitch_scoop_cents = float(np.mean(cents_contour[:n_att]))
         settled = np.flatnonzero(np.abs(cents_contour) < max(15.0, abs(pitch_scoop_cents) * 0.25))
-        pitch_scoop_ms = float(settled[0] * hop * 1000.0 / sr) if settled.size > 0 and abs(pitch_scoop_cents) > 15.0 else 0.0
+        pitch_scoop_ms = float(settled[0] * pyin_hop * 1000.0 / pyin_sr) if settled.size > 0 and abs(pitch_scoop_cents) > 15.0 else 0.0
 
         # Vibrato LFO via FFT of detrended sustain F0 contour (1.5 - 12 Hz)
         sustain_c = cents_contour[n_att:] if cents_contour.size > n_att + 8 else cents_contour
-        f0_sr = sr / hop
+        f0_sr = pyin_sr / pyin_hop
         vibrato_rate_hz = 0.0
         vibrato_depth_cents = 0.0
         if sustain_c.size >= 16:
@@ -686,6 +696,18 @@ def _extract_stereo_and_fx(stereo: np.ndarray, sr: int, onset_sample: int, hold_
         reverb_low_rt60_s=round(rt60_low, 3),
         reverb_high_rt60_s=round(rt60_high, 3),
     )
+
+
+def extract_stereo_and_fx_fast(
+    audio: np.ndarray,
+    sr: int,
+    *,
+    hold_s: float | None = None,
+) -> StereoFXFeatures:
+    """Fast Stereo/FX-only extraction (~15 ms) skipping heavy pYIN and HPSS computations."""
+    stereo = ensure_stereo(audio)
+    onset = detect_onset(to_mono(stereo), sr)
+    return _extract_stereo_and_fx(stereo, sr, onset_sample=onset.onset_sample, hold_s=hold_s)
 
 
 def extract_timbre_profile(
