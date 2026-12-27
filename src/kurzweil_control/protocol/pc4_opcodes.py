@@ -102,10 +102,31 @@ class PC4MultiSection(IntEnum):
 
 
 class PC4FXChainSection(IntEnum):
-    """Section selectors for cmd 0x0D (FX Chain)."""
+    """Section selectors for cmd 0x0D (FX Chain).
+
+    Sections 0x10..0x1F address individual FX box parameter payloads (0..15),
+    verified passively from PC4 SoundEditor `_DumpReq_Module.ASK_FX_CHAINBOX`
+    and live PC4 OS 4.46 read/write verification.
+    """
 
     BASE_AND_BOXES = 0x00
     VIRTUAL_PARAMS = 0x04
+    BOX_0 = 0x10
+    BOX_1 = 0x11
+    BOX_2 = 0x12
+    BOX_3 = 0x13
+    BOX_4 = 0x14
+    BOX_5 = 0x15
+    BOX_6 = 0x16
+    BOX_7 = 0x17
+    BOX_8 = 0x18
+    BOX_9 = 0x19
+    BOX_10 = 0x1A
+    BOX_11 = 0x1B
+    BOX_12 = 0x1C
+    BOX_13 = 0x1D
+    BOX_14 = 0x1E
+    BOX_15 = 0x1F
     WRITE_COMMIT = 0x11
 
 
@@ -203,7 +224,7 @@ VERIFIED_SECTIONS_BY_CMD: dict[int, frozenset[int]] = {
     int(PC4SectionCommand.FX_CHAIN): frozenset(int(s) for s in PC4FXChainSection),
 }
 
-VERIFIED_DUMP_SEND_FLAGS: frozenset[int] = frozenset({0x00, 0x11})
+VERIFIED_DUMP_SEND_FLAGS: frozenset[int] = frozenset({0x00, 0x01, 0x03, 0x11})
 
 VERIFIED_FXBOX_COMMANDS: frozenset[PC4ControlCommand] = frozenset(
     {
@@ -289,12 +310,47 @@ NAMED_NRPN_ALIASES: dict[str, PC4NrpnAddress] = {
         param_hi=0,
         param_lo=0x0B,
     ),
+    "vast.alg.input": PC4NrpnAddress(
+        space=int(PC4NrpnSpace.VAST_ALG),
+        sub_block=0,
+        page=0,
+        param_hi=0,
+        param_lo=0x01,
+    ),
+    "vast.alg.output": PC4NrpnAddress(
+        space=int(PC4NrpnSpace.VAST_ALG),
+        sub_block=0,
+        page=0,
+        param_hi=0,
+        param_lo=0x03,
+    ),
+    "vast.alg.out_mode": PC4NrpnAddress(
+        space=int(PC4NrpnSpace.VAST_ALG),
+        sub_block=0,
+        page=0,
+        param_hi=0,
+        param_lo=0x04,
+    ),
+    "vast.alg.connect": PC4NrpnAddress(
+        space=int(PC4NrpnSpace.VAST_ALG),
+        sub_block=0,
+        page=0,
+        param_hi=0,
+        param_lo=0x05,
+    ),
     "vast.alg.enter": PC4NrpnAddress(
         space=int(PC4NrpnSpace.VAST_ALG),
         sub_block=0,
         page=0,
         param_hi=0,
         param_lo=0x06,
+    ),
+    "vast.alg.leave": PC4NrpnAddress(
+        space=int(PC4NrpnSpace.VAST_ALG),
+        sub_block=0,
+        page=0,
+        param_hi=0,
+        param_lo=0x08,
     ),
 }
 

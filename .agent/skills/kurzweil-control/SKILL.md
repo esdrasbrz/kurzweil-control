@@ -44,6 +44,7 @@ Every operation MUST uphold these invariants (enforced by `SafetyGuard`):
 - **Cached FX Chain Catalog (Avoid Full USB-MIDI Sweeps):**
   - Search `data/pc4_fx_catalog.json` first (**2,727** PC4 OS 4.46 FX Chains: 2,719 Factory + 8 User, with `tags`, `mod_header_hex`, and `virtual_params` CC/label pairs for 394 piano/compressor/dynamics chains) instead of scanning IDs `1..4095` over SysEx.
   - Only call `read_fx_chain` / `list_objects("fx_chain", ...)` when inspecting full box bytes of a specific chain ID or refreshing newly saved User FX Chains (`4096+`).
+  - See `docs/pc4_protocol_reference.md` for verified `Dump_Send` flags (`0x01`/`0x03`/`0x11`), `FX_CHAIN` `BOX_0..BOX_15` (`0x10..0x1F`) & 384B `BASE_AND_BOXES` offsets, Program `common[0x54:0x56]` Insert FX ID, Compressor `FX_PRESET` IDs (`330..348`), and `vast.alg.*` NRPN aliases.
 - **Live Volatile Editing:**
   - `kurzweil_edit_param(param_path="space.sub.page.param", value=..., channel=0)` (CC 110–119 NRPN/KSA)
   - `kurzweil_send_cc(cc=74, value=96, channel=0)` (real-time timbre/FX controllers)

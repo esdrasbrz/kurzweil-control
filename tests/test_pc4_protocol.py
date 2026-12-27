@@ -269,8 +269,20 @@ def test_dump_send_roundtrip_named_and_unnamed() -> None:
     assert parsed_l.sub_idx == 2
     assert parsed_l.payload_8bit == payload
 
-    # Unverified Dump_Send flags (e.g. 0x01, 0x20) are strictly rejected (C-01)
-    for bad_flag in (0x01, 0x02, 0x20, 0x7F):
+    # Verified Dump_Send flags (0x01 WRITE_DATA, 0x03 WRITE_META) and FX_CHAIN BOX_0..BOX_15
+    for good_flag in (0x01, 0x03):
+        f = build_dump_send(
+            PC4SectionCommand.FX_CHAIN,
+            4900,
+            payload,
+            section=PC4FXChainSection.BOX_5,
+            flag=good_flag,
+        )
+        assert f[9] == 0x15
+        assert f[11] == good_flag
+
+    # Unverified Dump_Send flags (e.g. 0x02, 0x20) are strictly rejected (C-01)
+    for bad_flag in (0x02, 0x04, 0x20, 0x7F):
         with pytest.raises(ValueError, match="flag"):
             build_dump_send(
                 PC4SectionCommand.PROGRAM,
@@ -799,7 +811,7 @@ def test_security_c01_opcode_allowlists_and_master_write_ban() -> None:
         adapter.write_object_section(PC4SectionCommand.PROGRAM, 4900, 0x08, b"")
     with pytest.raises(OutOfBoundsError):
         adapter.write_object_section(
-            PC4SectionCommand.PROGRAM, 4900, PC4ProgramSection.COMMON, b"", flag=0x01
+            PC4SectionCommand.PROGRAM, 4900, PC4ProgramSection.COMMON, b"", flag=0x02
         )
 
     # FX-box commands restricted strictly to the 7 verified FXBOX_* opcodes
