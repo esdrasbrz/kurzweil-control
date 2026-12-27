@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Lint, type-check & tests (Python 3.12)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install system audio libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libportaudio2 libsndfile1 pulseaudio
+          pulseaudio --start --exit-idle-time=-1
+
+      - name: Install uv and Python 3.12
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Sync dependencies
+        run: uv sync --frozen --python 3.12 --extra dev
+
+      - name: Run Ruff lint
+        run: uv run ruff check src tests
+
+      - name: Run mypy type checks
+        run: uv run mypy src
+
+      - name: Run offline tests
+        run: uv run pytest -m "not hardware" --cov=kurzweil_control --cov-report=term-missing
