@@ -3,10 +3,10 @@
   "firmware": "4.46",
   "generated_at": "2026-12-27T00:00:57",
   "counts": {
-    "total": 2727,
+    "total": 2728,
     "factory": 2719,
-    "user": 8,
-    "virtual_params_fetched": 394
+    "user": 9,
+    "virtual_params_fetched": 395
   },
   "chains": [
     {
@@ -30129,6 +30129,103 @@
         }
       ],
       "mod_header_hex": "18 09 59 1b 18 09 57 1a 18 09 56 19 18 09 18 55"
+    },
+    {
+      "id": 4104,
+      "name": "Recital Pno Cmp",
+      "bank": "user",
+      "size_bytes": 384,
+      "tags": [
+        "compressor",
+        "piano"
+      ],
+      "virtual_params": [
+        {
+          "cc": 86,
+          "label": "String Resonance Enable"
+        },
+        {
+          "cc": 25,
+          "label": "String Resonance Amount"
+        },
+        {
+          "cc": 89,
+          "label": "Delay Enable"
+        },
+        {
+          "cc": 27,
+          "label": "Delay Amount"
+        },
+        {
+          "cc": 87,
+          "label": "Chorus Enable"
+        },
+        {
+          "cc": 26,
+          "label": "Chorus Amount"
+        },
+        {
+          "cc": 18,
+          "label": "Chorus Rate"
+        },
+        {
+          "cc": 3,
+          "label": "Delay Time"
+        },
+        {
+          "cc": 16,
+          "label": "Delay Feedback"
+        },
+        {
+          "cc": 80,
+          "label": "EQ Enable"
+        },
+        {
+          "cc": 71,
+          "label": "Bass Gain"
+        },
+        {
+          "cc": 70,
+          "label": "Bass Freq"
+        },
+        {
+          "cc": 73,
+          "label": "Mid Gain"
+        },
+        {
+          "cc": 72,
+          "label": "Mid Freq"
+        },
+        {
+          "cc": 79,
+          "label": "Treble Gain"
+        },
+        {
+          "cc": 78,
+          "label": "Treble Freq"
+        },
+        {
+          "cc": 24,
+          "label": "Comp Amount"
+        },
+        {
+          "cc": 85,
+          "label": "Comp Enable"
+        },
+        {
+          "cc": 14,
+          "label": "Motion Rate"
+        },
+        {
+          "cc": 81,
+          "label": "Presence"
+        },
+        {
+          "cc": 17,
+          "label": "String Resonance Decay"
+        }
+      ],
+      "mod_header_hex": "18 09 59 1b 18 09 57 1a 18 09 56 19 18 00 00 00"
     }
   ]
 }
